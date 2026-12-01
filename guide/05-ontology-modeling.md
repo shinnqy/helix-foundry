@@ -1,365 +1,405 @@
-# 第 5 章：Ontology 建模全解（实体、属性、关系、规则与来源映射）
+# 第 5 章：Ontology 建模全解（实体、属性、关系、规则、映射与不可变版本）
 
-**上一章留下的问题**：现在数据库表已经变成 S3 里的 `.jsonl.gz` 快照，合同和电话纪要也变成了干净的文本文件。但它们仍是“物理孤岛”：
-- `accounts` 表里客户叫 `name`，主键叫 `account_id`；`product_usage` 表里外键也叫 `account_id`，但业务主键是 `(account_id, month)` 组合；
-- `subscriptions` 表里 `plan` 只是个字符串 `"Enterprise"`，但合同里也会提到它，它其实是一个被多个订阅共享的实体 `Plan`；
-- 电话纪要里会提到“我们向 Northwind 承诺了 5,000 美元抵扣”，数据库里根本没有 `Commitment`（承诺）和 `Conversation`（对话）这两张表！
-- 什么叫“即将续约（`renewal_due`）”？什么算“非法脏数据（工单关闭时间早于创建时间）”？这些业务口径如果只写在 Prompt 里，LLM 每次回答都会漂移。
+**上一章留下的问题**：现在数据库表已经变成 S3 里的 `.jsonl.gz` 快照，CSV/PDF/MDX 文档也完成了安全解析。但它们依然是“物理孤岛”：
+- `accounts` 表里客户叫 `name`、主键叫 `account_id`；`product_usage` 表的主键是 `(account_id, month)` 复合键；
+- `subscriptions` 表里 `plan` 只是个字符串 `"Enterprise"`，但合同里也会提到它，业务上它是一个共享实体 `Plan`；
+- 电话纪要里写着数据库里根本没有的 `Commitment`（客户承诺）与 `Conversation`（沟通记录）；
+- 什么叫“即将续约（`renewal_due`）”？什么算“工单关闭早于打开”的脏数据？怎么确保业务定义与物理表解耦，且版本切换时不互相覆盖？
 
-**本章要回答**：Helix Foundry 到底是怎么用结构化语言精确定义**业务实体、属性、关系、Datalog 规则与约束、结构化表映射和非结构化文档抽取路由**的？版本怎么管理、修改怎么验证？
+**本章的做法**：先彻底讲清本项目 `agent_bundle` 中 `ontology.toml` 与 `mappings.toml` 的完整语义规范（结合真实 Acme Corp 示例 `backend/sample/acme.json`），再亲手实现后端关于**本体解析校验、名称归一化、源标识哈希、文档抽取路由解析与乐观锁版本发布**的 **6 个核心生产函数**。
 
 ```text
-先看哪一层要改：
-ontology/           新建    手写定义校验 + agent_bundle 解析、Key/NormName 规范化、TOML 结构拆解
-store/              扩展    ontology_versions (不可变版本 + document_set_ids 范围) + CAS 发布/回滚
-OntologyWorker      扩展    支持两种任务：从零/迭代生成（第 6 章）与人工编辑 Revise（本章）
+先看哪一层要改（第 5 章 6 个手写单元）：
+backend/ontology/ontology.go                     → Parse / Validate                严格解析（禁用未知字段）与全图引用校验
+backend/store/model/foundry_review_decisions.go  → FoundryNormName                 三端逐字符一致的实体名归一化算法
+backend/ontologyagent/ask.go                     → TableSourceID                   跨连接器防碰撞的稳定源标识 src_<16hex>
+backend/ontologyagent/routes.go                  → ParseDocumentRoutes             解析 mappings.toml 中 [extractions.*] 文档集范围
+backend/store/ontology_versions.go               → SetCurrentOntologyVersion       空安全等号 <=> CAS 发布/回滚 + 裁剪不兼容决策
 ```
 
 ## 本章任务卡
 
 | | |
-|---|---|
-| **要解决什么** | 把“物理表列 + 自由文档”与“业务概念世界”解耦，建立可校验、可版本化、可自动编译为图谱写入与推理逻辑的 Ontology 规范 |
-| **要实现什么** | 完整 `ontology.toml` 与 `mappings.toml` 规范、`TableSourceID` 稳定源标识、`FoundryNormName` 与 `entity_key` 编码、不可变版本与乐观锁发布、`Revise` 增量编辑协议 |
-| **要调用什么** | `ontology.toml`（`[types]`/`[links]`/`[relations]`/`[rules]`/`[constraints]`）、`mappings.toml`（`[mappings]`/`[extractions]`/`[enrichments]`）、Datalog 规则与 `EvidenceCard` |
-| **为什么这样做** | 把“语义定义（是什么）”放在 `ontology.toml`，把“数据绑定（从哪来）”放在 `mappings.toml`。换了底表或加了文档集，不用动业务定义；改了规则，能在不改图库的前提下直接干跑（Dry-Run）测出影响面 |
+| --- | --- |
+| **要解决什么** | 把“业务概念世界（实体/属性/关系/Datalog 规则与约束）”与“物理数据绑定（表映射/文档抽取路由）”彻底分层，并实现可校验、不可变、可回滚的版本管理 |
+| **要实现什么** | `ontology-Parse`、`ontology-Validate`、`model-FoundryNormName`、`ontologyagent-TableSourceID`、`ontologyagent-ParseDocumentRoutes`、`store-SetCurrentOntologyVersion`（6 个生产函数） |
+| **要调用什么** | `json.Decoder.DisallowUnknownFields`、`golang.org/x/text/unicode/norm`（NFKC/NFC）、`BurntSushi/toml`、MySQL `<=>` CAS |
+| **为什么这样做** | 把“是什么”留在 `ontology.toml`、把“从哪来”留在 `mappings.toml`，才能同时支持多源融合、实时 Datalog 求值、文档白名单写权隔离与受限成员按源权限裁剪 |
 
-## 5.1 为什么把一份本体拆成 `ontology.toml` 和 `mappings.toml`？
+## 5.1 准备本章工作区
 
-在 Helix Foundry 的核心源码里，一个可加载到 HelixDB 的本体版本（`format = "agent_bundle"`，定义见 `backend/ontologyagent/generator.go`）由三个核心载荷组成：
-
-```go
-type Definition struct {
-	Format          string          `json:"format"`            // 固定 "agent_bundle"
-	ParentVersionID string          `json:"parent_version_id,omitempty"`
-	Status          string          `json:"status"`            // "done" 或 "budget_exhausted"
-	OntologyTOML    string          `json:"ontology_toml"`     // ① 业务世界长什么样（实体/属性/关系/规则/约束）
-	MappingsTOML    string          `json:"mappings_toml"`     // ② 物理数据怎么灌进来（表映射 + 文档抽取 + 富化）
-	Draft           json.RawMessage `json:"draft"`             // ③ 每个条目的理由(rationale)、证据(evidence_ids)、能力问题(CQ)、遗留项(left_out)
-	Questions       json.RawMessage `json:"questions"`         // 非阻塞确认问题
-	Summary         *string         `json:"summary"`
-	Rules           *RuleCounts     `json:"rules"`             // {Count, Evaluated}：所有规则必须已评估才能加载！
-}
+```bash
+python3 "$UPSTREAM/guide/tools/steps.py" support 05 "$LEARN"
+python3 "$UPSTREAM/guide/tools/steps.py" files 05 | grep "^edit"
 ```
 
-*(注：仓库里的 `backend/ontology/ontology.go` 还保留着早期的手写 JSON 格式 `foundry_v1`，只用于手动编辑校验，永远不能直接加载到 HelixDB；真正驱动知识图谱构建、规则推理与问答的是上面的 `agent_bundle`。)*
+## 5.2 先吃透语义设计：`ontology.toml` 与 `mappings.toml` 全解
 
-**把 `ontology.toml` 与 `mappings.toml` 拆开，带来三个立竿见影的工程收益：**
-1. **业务视角极度干净**：前端“本体概览”、LLM 回答问题（`Ask`）、Datalog 规则求值（`Read`）只需要看 `ontology.toml`，不会被源表主键转换或 S3 路径干扰。
-2. **多源融合自然成立**：同一个实体 `Account` 的大部分属性来自 PostgreSQL `accounts` 表（写在 `[mappings.accounts]`），但它的 `notice_days`（解约通知期）和 `service_credit_terms`（服务抵扣条款）来自非结构化 PDF 合同（写在 `[extractions.customer_documents.types.Account]`）！
-3. **数据源级权限裁剪（第 8 章）**：给受限成员授予“只看某几个数据源”时，引擎结合 `mappings.toml` 就能精确推算出哪些类型、哪些关系、哪些属性对这个人不可见！
+Foundry 支持两种本体版本格式：早期手写 JSON 格式 `foundry_v1`（见 5.3 节，仅用于手工校验、不可加载到图库）和真正驱动知识图谱构建、规则推理与问答的 **`agent_bundle`**（包含 `ontology_toml`、`mappings_toml`、`draft` 理由与证据卡片、`questions` 和 `rules` 评估计数）。
 
----
-
-## 5.2 精讲 `ontology.toml`：业务世界的五种构件
-
-直接对照本项目真实的 **Acme Corp** 示例（`backend/sample/acme.json`），把五种构件掰开揉碎讲透。
-
-### 构件 1：业务实体（`[types.<TypeName>]`）—— Keyed vs Named
-
-这是 Ontology 设计最容易写错、但本项目处理得极其优雅的地方：**所有实体严格分成两大类——有主键实体（Keyed）和按名称识别的实体（Named）。**
+### 1. `ontology.toml`：业务世界的五种构件（Acme Corp 真实片段）
 
 ```toml
-# ① 有主键实体（Keyed）：有稳定的业务键，甚至可以是复合主键
+# ① 有主键实体（Keyed）：有稳定业务主键，在 HelixDB 中编码为 entity_key（如 "sACC-007"、"sACC-007|d2026-10-01"）
 [types.Account]
 description = "A customer organisation that buys Acme Corp's software, identified by its account id."
 props = { account_id = "string", account_name = "string", country = "string", customer_since = "date", industry = "string", notice_days = "integer", segment = "string", service_credit_terms = "string" }
-key = ["account_id"]
-names = ["account_name"]
+key = ["account_id"]          # 主键列仅限 string | integer | date | datetime（禁止 float）
+names = ["account_name"]      # 展示名与匹配名，引擎自动建立 <prop>__nn 归一化索引
 
 [types.Contact]
 description = "A person at a customer account whom Acme Corp deals with, identified by their contact id."
 props = { contact_id = "string", email = "string", full_name = "string", role = "string", title = "string" }
 key = ["contact_id"]
 names = ["full_name"]
-identifiers = { email = "email" }
+identifiers = { email = "email" }   # 外部硬标识符：文档中出现邮箱即可直接精确锚定！
 
 [types.MonthlyUsage]
-description = "One account's product usage in one calendar month, identified by the account and the month."
 props = { account_ref = "string", active_users = "integer", jobs_scheduled = "integer", month = "date" }
-key = ["account_ref", "month"]   # 复合主键！
+key = ["account_ref", "month"]      # 复合主键
 
-# ② 按名称识别的实体（Named）：没有 `key` 字段！
+# ② 按名称识别的实体（Named）：无 key 字段，在 HelixDB 中靠 norm_name 锚定身份！
 [types.Plan]
 description = "A product tier Acme Corp sells, identified by its name."
 
 [types.Commitment]
-description = "Something Acme Corp has promised or owes a customer account, such as a feature, a deliverable, a price term or a credit, identified by what it promises."
+description = "Something Acme Corp has promised or owes a customer account."
 props = { amount_usd = "float", due_on = "date" }
-```
 
-**逐行看为什么每个字段都必不可少：**
-
-1. **强类型属性系统 `props`（6 种原子类型）**：
-   见 `backend/store/model/foundry_review_decisions.go` 的 `FoundryPropType`：仅允许 `"string" | "integer" | "float" | "boolean" | "date" | "datetime"`。
-   - **为什么不允许随便写 `"any"` 或嵌套 JSON？** 因为 Datalog 规则要写 `s.current_term_end <= today + 90d`（日期加减）、`t.closed_at < t.opened_at`（时间戳比较），看板要做 `sum(amount_usd)` 聚合；强类型保证了写入校验、图索引与规则比较全链路无歧义。
-2. **`key` 与规范化 `entity_key` 编码**：
-   Keyed 实体的主键列只能是 `string | integer | date | datetime`（浮点不能做主键，避免精度漂移）。在写入 HelixDB 时，复合主键会被编码成一个全局唯一且可逆的字符串 `entity_key`（见 `backend/store/model/foundry_review_decisions.go` 的 `decodeFoundryKey`）：
-   - 前缀标明类型：`s`（字符串，转义 `\\`、`\|`、`\u{hex}`）、`i`（64 位整数）、`d`（ISO 日期）、`t`（RFC3339 UTC 时间），多列之间用 `|` 拼接！
-   - 例如：`Account("ACC-007")` → `entity_key = "sACC-007"`；`MonthlyUsage("ACC-007", 2026-10-01)` → `entity_key = "sACC-007|d2026-10-01"`。
-3. **`names` 与 `<prop>__nn` 归一化索引**：
-   `Account` 的 `key` 是冰冷的 `ACC-007`，但文档里和人类嘴里说的是 `"Northwind Traders"`！声明 `names = ["account_name"]` 后：
-   - 图探索 UI 自动优先把 `account_name` 显示为节点名字（第 9 章 `naming.ts`）；
-   - 引擎自动为它维护一个规范化索引字段 `account_name__nn = "northwind traders"`，文档抽取器看到 `"Northwind Traders"` 就能高速匹配到 `ACC-007`！
-4. **`identifiers`（外部硬标识符）**：
-   `Contact` 声明 `identifiers = { email = "email" }`，`Ticket` 声明 `identifiers = { ticket_id = "code" }`。当会议纪要提到 `alice@northwind.io` 或 `TKT-1042` 时，文档抽取器可以**直接按硬标识符精确锚定**，完全绕过人名重名的歧义！
-5. **Named 实体与 `norm_name` 归一化函数**：
-   像 `Plan`（`"Enterprise"`）、`Commitment`（`"Q3 SLA credit"`）天然没有数据库自增 ID，也没有 `key` 字段。它们在图谱里靠 **`norm_name`** 作为唯一身份！
-   为了保证 Go 后端、Rust Agent 和 TypeScript 前端算出的 `norm_name` **逐字符完全一致**，三端实现了同一套归一化算法（`FoundryNormName`）：
-   - ① Unicode **NFKC** 规范化（全角变半角、兼容字符合一）；
-   - ② 转小写，特别处理土耳其语带点大写 `İ → i`（去掉多余的组合点）和希腊语词尾 `ς → σ`；
-   - ③ **NFC** 规范化；
-   - ④ 只保留字母、数字、组合变音符、`+#&@$`，以及词间/前导点号（保留 `.NET`、`Node.js`，但去掉句末句号），其余标点和连续空白全部折叠成单个空格并去掉首尾空格！
-
-文件：`ontology/norm.go`
-
-<!-- file: ontology/norm.go -->
-
-```go
-package ontology
-
-import (
-	"strings"
-	"unicode"
-
-	"golang.org/x/text/unicode/norm"
-)
-
-// NormName 与 Rust 引擎 extraction::text::norm_name、前端 explore/naming.ts 保持逐字一致。
-func NormName(s string) string {
-	s = norm.NFKC.String(s)
-	var lowered strings.Builder
-	for _, r := range s {
-		switch r {
-		case 'İ': // U+0130：标准 ToLower 会变成 'i' + U+0307，这里直接归一成 'i'
-			lowered.WriteRune('i')
-		case 'ς': // 希腊语词尾 sigma，归一为普通 sigma
-			lowered.WriteRune('σ')
-		default:
-			lowered.WriteRune(unicode.ToLower(r))
-		}
-	}
-	runes := []rune(norm.NFC.String(lowered.String()))
-	var out strings.Builder
-	spacePending := false
-	for i, r := range runes {
-		keep := unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Mn, r) ||
-			r == '+' || r == '#' || r == '&' || r == '@' || r == '$'
-		if !keep && r == '.' {
-			// 保留 ".NET" 或 "Node.js" 里的点，忽略普通英文句尾的句号。
-			nextIsWord := i+1 < len(runes) && (unicode.IsLetter(runes[i+1]) || unicode.IsDigit(runes[i+1]))
-			keep = nextIsWord
-		}
-		if keep {
-			if spacePending && out.Len() > 0 {
-				out.WriteByte(' ')
-			}
-			spacePending = false
-			out.WriteRune(r)
-		} else {
-			spacePending = true
-		}
-	}
-	return out.String()
-}
-```
-
-### 构件 2：关系与抽象关系（`[links.<name>]` & `[relations.<name>]`）
-
-```toml
+# ③ 关系（Links）与抽象超关系（Relations）
 [links.contact_at]
 from = "Contact"
 to = "Account"
 description = "The contact works at the account."
-cardinality = "one"    # 每个 Contact 最多属于 1 个 Account（默认 "many"）
-required = true        # 每个 Contact 必须有 1 条 contact_at 边，缺失会产生违规记录！
+cardinality = "one"    # 单值边（默认 "many"）；冲突或放行时按时间序取代旧边
+required = true        # 缺失会在 Ingest Sweep 阶段产出 FoundryViolation
 
-[links.subscription_of]
-from = "Subscription"
-to = "Account"
-description = "The subscription is held by the account."
-cardinality = "one"
-required = true
+# 还支持 inverse_of / symmetric / transitive / chain / implies 等逻辑声明
 
-[links.promised_to]
-from = "Commitment"
-to = "Account"
-description = "The commitment is owed to the account."
-# 文档抽取出的多对多关系，不设 cardinality="one" 和 required
-```
-
-除了基本的 `from`、`to`、`props`（边属性）、`cardinality`、`required` 外，Link 还支持丰富的逻辑声明（见 `turn_request.json` 的 `ItemId`）：
-- `inverse_of`（互逆关系，例如 `owns` 是 `owned_by` 的逆）
-- `symmetric = true`（对称关系，例如 `partner_of`）
-- `transitive = true`（传递关系，例如 `subsidiary_of`）
-- `chain = ["a", "b"]`（属性链推导，例如 `invoice_for` + `subscription_of` 推出 `billed_to`）
-- `implies` 与 `[relations.<name>]`（超关系/抽象关系，例如把 `contact_at` 和 `requested_by` 归入同一个抽象关系下统一查询）
-
-**为什么 `cardinality = "one"` 如此重要？**
-在后面第 8 章的数据治理中，如果两份文档对同一条 `cardinality = "one"` 的边抽出了冲突目标，或者人工决定放行（`release`）一条新边，引擎会按“引文日期 → 文档日期 → 决策时间戳”排序，**自动取代冲突的旧边并记录历史**；而在多值边上，多条事实可以和平共存。
-
-### 构件 3：Datalog 派生规则（`[rules.<name>]`）
-
-业务定义（如“高风险客户”、“即将续约订阅”、“超期未付账单”）不要硬编码在 SQL 里，而是写成声明式 Datalog 规则：
-
-```toml
+# ④ 读时求值的 Datalog 派生规则（绝不物化落盘，按 as_of 实时算并可展开证明树）
 [rules.renewal_due]
 description = "A subscription is due for renewal when it is not canceled and its current term ends within ninety days."
 datalog = 'renewal_due(s) :- Subscription(s), s.status != "canceled", s.current_term_end != null, s.current_term_end <= today + 90d.'
-```
 
-**关键设计原则（见 `src/shared/foundry-read.ts`）：派生规则永远在读取时按 `as_of` 日期实时求值，绝不写死落盘！**
-想想为什么：今天（`2026-10-28`）距离到期还有 95 天的订阅，6 天后自动变成 `renewal_due`；如果不落盘、而在读图时传入 `as_of = "2026-11-03"` 实时求值，数据永远不会过期，还能自由穿越回历史某一天查“当时哪些订阅即将到期”，更能一键输出完整的**逻辑证明树（`explain`）**！
-
-### 构件 4：Datalog 数据质量约束（`[constraints.<name>]`）
-
-```toml
+# ⑤ Datalog 数据质量约束（severity = "block" | "warn"，经 EvidenceCard 统计门控后生效）
 [constraints.ended_after_started]
 description = "A subscription ends no earlier than it starts."
-severity = "block"   # "block" 或 "warn"
-datalog = "violation(s) :- Subscription(s), s.ended_on < s.started_on."
-
-[constraints.ticket_closed_after_opened]
-description = "A ticket closes no earlier than it opens."
 severity = "block"
-datalog = "violation(t) :- Ticket(t), t.closed_at < t.opened_at."
+datalog = "violation(s) :- Subscription(s), s.ended_on < s.started_on."
 ```
 
-- `Ingest` 的第三阶段（Sweep）会自动跑完所有约束，把违规实体落成图里的 `FoundryViolation` 记录，供业务团队追踪数据质量。
-- 更厉害的是：**每一条规则和约束在草案阶段都必须经过证据门控（`EvidenceCard`）**！引擎会在采样数据上实测它的 `subjects`（被测主体数）、`violation_rate`（违规率）、`failure_rate_bound`（统计失败率上界）、`counterexamples`（反例），给出裁决 `verdict = "rule" | "warn" | "refused"`。只有 `Rules.Evaluated == Rules.Count` 的版本，后端的 `LoadRefusal()` 才放行加载！
+> 强类型属性 `props` 仅允许 6 种原子类型：`string | integer | float | boolean | date | datetime`，确保日期加减（`today + 90d`）、时间比较与聚合统计全链路无歧义。
 
-### 构件 5：能力问题（Competency Questions, CQ）与 `left_out`
-
-本体不是“把数据库所有列原样搬进图谱”！Acme 的 `accounts` 表里有 `account_manager`（员工个人邮箱，属于 PII）和 `city`（业务问题根本不问城市），它们会被显式记进 `draft.left_out` 并写明原因。而所有保留下来的实体、属性和关系，都要在 `draft.items` 里声明 `serves = ["cq.CQ2", ...]`——**每一个建模决策都要追溯到具体的业务问题（CQ）和采样证据（`evidence_ids`）！**
-
----
-
-## 5.3 精讲 `mappings.toml`：结构化表映射 + 文档抽取路由 + 人物富化
-
-有了完美的业务本体 `ontology.toml`，现在看 `mappings.toml` 怎么把第 3、4 章同步进来的物理数据精准接上去。
-
-### 1. 稳定的逻辑源标识 `TableSourceID`
-
-不要直接把 `"public.accounts"` 当成映射里的源名字——如果工作区接了两个 PostgreSQL，两个库里都有 `accounts` 表就会冲突！
-本项目（`backend/ontologyagent/routes.go`）用**确定性哈希**给每张连接器表分配唯一源 ID：
-
-```go
-// TableSourceID = "src_" + hex(sha256(connectorID + "\x00" + tableName)[:8])
-func TableSourceID(connectorID, table string) string {
-	h := sha256.Sum256([]byte(connectorID + "\x00" + table))
-	return "src_" + hex.EncodeToString(h[:8])
-}
-```
-如果是用户上传的 CSV/Parquet 表格文件，直接用它的 `document.ID` 作为 `source`。
-
-### 2. 结构化表映射（`[mappings.<name>]`）
-
-看 Acme Corp 的 `contacts` 和 `subscriptions` 两段真实映射（摘自 `backend/sample/acme.json:858`）：
+### 2. `mappings.toml`：结构化表映射 + 文档抽取路由 + 富化映射
 
 ```toml
-# 示例 A：把 contacts 表映射为 Contact 实体，并连向已存在的 Account
+# ① 结构化表映射：row_key 用于 Diff Reload 与来源行证据，transform 做确定性清洗
 [mappings.contacts]
 source = "src_9f2a1b4c8e7d6012"
 row_key = ["contact_id"]
-links = [
-  { link = "contact_at", from = "contact", to = "account" },
-]
+links = [{ link = "contact_at", from = "contact", to = "account" }]
 
 [mappings.contacts.bind.contact]
 type = "Contact"
 key = { contact_id = { field = "contact_id", transform = ["upper"] } }
-props = { email = { field = "email", transform = ["lower"] }, full_name = { field = "full_name", transform = ["collapse_ws"] }, role = "role", title = "title" }
-missing = "create"     # 主实体：不存在就创建！
+props = { email = { field = "email", transform = ["lower"] }, full_name = { field = "full_name", transform = ["collapse_ws"] } }
+missing = "create"   # 主实体：不存在即创建
 
 [mappings.contacts.bind.account]
 type = "Account"
 key = { account_id = { field = "account_id", transform = ["upper"] } }
-missing = "report"     # 外键引用实体：绝不悄悄造假客户，找不到就报错记录！
+missing = "report"   # 外键引用：绝不造幽灵客户，缺失记为断链报告！
 
-# 示例 B：同时创建 Named 实体 Plan 并建立两条边
-[mappings.subscriptions]
-source = "src_3c8e01f2b4a9d711"
-row_key = ["subscription_id"]
-links = [
-  { link = "subscription_of", from = "subscription", to = "account" },
-  { link = "on_plan", from = "subscription", to = "plan" },
-]
-
-[mappings.subscriptions.bind.plan]
-type = "Plan"
-name = { field = "plan", transform = ["collapse_ws"] }   # Named 类型用 name 而非 key！
-missing = "create"
-```
-
-**逐行看表映射的四个关键设计：**
-- **`row_key`**：标识源表里的一行（用于增量 Diff Reload 比对、以及写进 `FoundryEvidence` 证明“这个属性来自这张表的哪一行”）。
-- **`bind.<alias>` + `transform`**：先做轻量确定性清洗（`upper` 统一大写编号、`lower` 统一邮箱、`collapse_ws` 折叠多余空格），确保 `acc-007` 和 `ACC-007` 永远合并成同一个节点！
-- **`missing = "create"` vs `missing = "report"`**：这是图谱质量的护城河！`accounts` 表的映射用 `missing = "create"` 创建客户；`contacts` 表的 `bind.account` 用 `missing = "report"`——如果某个联系人指向了不存在的 `ACC-999`，系统不会静默制造一个没有任何属性的幽灵客户，而是生成可审计的断链报告！
-- **`parent = "<parent_mapping>"`**：如果同步表（比如 Stripe/GitHub JSON）里嵌套了数组字段（如订单明细 `line_items[]`），子映射只需指定 `parent` 即可展开嵌套数组，不需要先做 ETL 拆表。
-
-### 3. 非结构化文档抽取路由（`[extractions.<name>]`）
-
-非结构化文档绝对不能“把整张大本体丢给 LLM 自由发挥”——否则 LLM 会乱造实体、乱改数据库里的权威字段！看本项目怎么精准划定抽取边界：
-
-```toml
+# ② 非结构化文档抽取路由：严格划定“哪些实体只对齐、哪些可新建、哪些字段允许文档补充”
 [extractions.customer_documents]
-documents = "all"   # 或指定文档集 ID 数组 ["set_01J..."]；未命中任何路由的文档直接判 out_of_scope（$0 消耗）
+documents = "all"   # 或指定文档集 ID 列表；未命中的文档直接 out_of_scope（$0 消耗）
 links = ["conversation_with", "attended_by", "discussed", "promised_to"]
 
-# 数据库权威实体：不设 create=true（只允许对齐解析，不允许文档凭空造假客户！）
-# 但明确白名单授权文档可补充合同里的两个字段：
 [extractions.customer_documents.types.Account]
-props = ["notice_days", "service_credit_terms"]
+props = ["notice_days", "service_credit_terms"]   # 不设 create=true：绝不允许文档凭空造客户！
 
-# 只存在于会议纪要里的实体：明确授权 create = true
 [extractions.customer_documents.types.Commitment]
 create = true
 props = ["due_on", "amount_usd"]
-
-[extractions.customer_documents.types.Conversation]
-create = true
-props = ["held_on", "summary", "risks"]
-
-# Contact 和 Ticket：只参与对齐连边（attended_by / discussed），既不新建也不改属性
-[extractions.customer_documents.types.Contact]
-[extractions.customer_documents.types.Ticket]
 ```
-
-**一眼看懂这套设计的威力**：数据库权威主数据（`Account`、`Contact`、`Ticket`）与文档增量知识（`Commitment`、`Conversation`、合同条款 `notice_days`）的写权限边界清清楚楚！
-
-### 4. 外部人物富化映射（`[enrichments.<name>]`）
-
-如果开启了 People Enrichment（`backend/enrichment/`），`mappings.toml` 还允许至多一段 `[enrichments.<name>]`：声明从哪个实体（如 `Contact`）提取线索（`email`、`linkedin_url`），查到外部公开履历后再映射回哪些属性与 `work_history` 关系，写入时自动标低可信度 `trust = 0.7`（低于业务库，绝不覆盖主库权威值）。
 
 ---
 
-## 5.4 不可变版本、乐观锁发布与 `Revise` 差异编辑
+## 5.3 手写单元 1–2：严格解析与全图引用校验（`ontology/ontology.go`）
 
-本体一旦投入生产，绝对不能原地 `UPDATE ontology_versions SET ontology_toml = ...`！否则已经加载进 HelixDB 的图谱就会和本体定义对不上号。
+在 `backend/ontology/ontology.go` 中实现 `Parse` 和 `Validate`——它展示了如何把一份本体 JSON 的全部结构、表列引用、关系端点、规则实体和约束参数一次性检查到位，且把错误信息收集齐（最多 20 条）一次性反馈给用户，而不是改一个错再报下一个错：
 
-本项目坚持三项铁律（见 `backend/store/ontology_versions.go`、`backend/api/ontology.go`、`backend/workers/foundry-ontology-worker/revise.go`）：
+<!-- implement: ontology-Parse -->
 
-1. **版本永远不可变且单调递增**：每次生成或修改都插入一条新 `ontology_versions`（在 `foundry_ontologies` 行锁下 `MAX(version)+1`），记录 `parent_version_id` 和该版本绑定的 `document_set_ids` 范围。
-2. **乐观锁发布与一键回滚（`SetCurrentOntologyVersion`）**：
-   前端切换当前版本时必须带上 `expected_current_version_id`，SQL 用 MySQL 空安全等号 `WHERE id = ? AND current_version_id <=> ?` 做 CAS，防止两个人同时发布互相覆盖；回滚只需把 `current_version_id` 切回老版本 ID，同时在同一个事务里调用 `pruneFoundryReviewDecisions` 清理掉与目标版本不兼容的审核决策。
-3. **无 LLM 成本的 `Revise` 增量编辑与干跑（Dry-Run）**：
-   人想手工改一条规则（比如把 `renewal_due` 从 `90d` 改成 `60d`）或删一个不需要的属性时，提交 1～100 条 `OntologyEdit`（`{"put":{"item_id":"rule.renewal_due","toml":"..."}}` 或 `{"remove":{"item_id":"..."}}`）：
-   - `OntologyWorker` 调用 Agent 的 `Revise` RPC（**不调用 LLM，零 Token 费用**），把当前线上 Load 通过只读代理挂给它；
-   - Agent 校验语法、引用完整性、Lint 检查，并在**真实线上图谱上干跑新规则**，返回每个修改条目的最新 `EvidenceCard` 与 `Findings`；
-   - `dry_run = true` 时只存报告不发版；人确认无误后 `dry_run = false` 才落盘为新的不可变 `OntologyVersion`！
+```go
+func Parse(raw []byte) (Definition, error) {
+	var d Definition
+	if len(raw) > MaxBytes {
+		return d, &InvalidError{Problems: []string{fmt.Sprintf("the definition is larger than %d bytes", MaxBytes)}}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&d); err != nil {
+		return d, &InvalidError{Problems: []string{"the definition is not valid: " + err.Error()}}
+	}
+	return d, nil
+}
+```
 
-### 走一遍：Acme Corp 一次 `Revise` 干跑修改规则
+<!-- implement: ontology-Validate -->
 
-1. 业务同学想把 `renewal_due` 窗口从 90 天收紧到 60 天，提交：
-   `{"put": {"item_id": "rule.renewal_due", "toml": "[rules.renewal_due]\n...\ndatalog = '... <= today + 60d.'"}}`，设 `dry_run = true`。
-2. `OntologyWorker` 领到修订任务，检查当前 Load 是否可用，开启只读 `graphproxy`（第 7 章）连向当前 Load。
-3. Agent 校验 Datalog 语法通过，在真实图谱的 45 条订阅上重算，返回 `ReviseCard`：`instances` 从 12 条变为 7 条，`verdict = "rule"`，0 条 Lint 警告。
-4. 同学看完数据满意，发 `dry_run = false`，MySQL 生成 `version = 2`（`parent_version_id = v1`）。
+```go
+func Validate(d Definition, tables []Table) error {
+	v := &validator{}
+	columns := map[Source][]string{}
+	for _, t := range tables {
+		columns[Source{ConnectorID: t.ConnectorID, Table: t.Name}] = t.Columns
+	}
+	if len(d.Entities) == 0 {
+		v.add("define at least one entity")
+	}
+	entities := map[string]Entity{}
+	for i, e := range d.Entities {
+		where := fmt.Sprintf("entity %d", i+1)
+		if e.Name != "" {
+			where = fmt.Sprintf("entity %q", e.Name)
+		}
+		switch {
+		case strings.TrimSpace(e.Name) == "":
+			v.add("%s has no name", where)
+		case entities[e.Name].Name != "":
+			v.add("entity %q is defined twice", e.Name)
+		default:
+			entities[e.Name] = e
+		}
+		cols, synced := columns[e.Source]
+		if !synced {
+			v.add("%s reads %s, which is not a synced table of this workspace", where, describe(e.Source))
+			continue
+		}
+		hasColumn := func(name string) bool { return len(cols) == 0 || slices.Contains(cols, name) }
+		if e.PrimaryKey == "" || !hasColumn(e.PrimaryKey) {
+			v.add("%s primary key %q is not a column of %s", where, e.PrimaryKey, e.Source.Table)
+		}
+		seen := map[string]bool{}
+		for _, p := range e.Properties {
+			switch {
+			case seen[p.Name]:
+				v.add("%s lists property %q twice", where, p.Name)
+			case !hasColumn(p.Name):
+				v.add("%s property %q is not a column of %s", where, p.Name, e.Source.Table)
+			}
+			seen[p.Name] = true
+		}
+	}
+	for i, r := range d.Relationships {
+		where := fmt.Sprintf("relationship %d", i+1)
+		if r.Name != "" {
+			where = fmt.Sprintf("relationship %q", r.Name)
+		}
+		if r.Name == "" {
+			v.add("%s has no name", where)
+		}
+		v.field(entities, where, "from", r.From, r.FromProperty)
+		v.field(entities, where, "to", r.To, r.ToProperty)
+		if !slices.Contains(Cardinalities, r.Cardinality) {
+			v.add("%s cardinality %q is not one of %s", where, r.Cardinality, strings.Join(Cardinalities, ", "))
+		}
+	}
+	for i, r := range d.Rules {
+		where := fmt.Sprintf("rule %d", i+1)
+		if r.Name != "" {
+			where = fmt.Sprintf("rule %q", r.Name)
+		}
+		if r.Name == "" || strings.TrimSpace(r.Expression) == "" {
+			v.add("%s needs a name and an expression", where)
+		}
+		if r.Entity != "" && entities[r.Entity].Name == "" {
+			v.add("%s applies to entity %q, which is not defined", where, r.Entity)
+		}
+	}
+	for i, c := range d.Constraints {
+		where := fmt.Sprintf("constraint %d", i+1)
+		if c.Name != "" {
+			where = fmt.Sprintf("constraint %q", c.Name)
+		}
+		if c.Name == "" {
+			v.add("%s has no name", where)
+		}
+		if !slices.Contains(ConstraintKinds, c.Kind) {
+			v.add("%s kind %q is not one of %s", where, c.Kind, strings.Join(ConstraintKinds, ", "))
+		}
+		if c.Kind == "check" && strings.TrimSpace(c.Expression) == "" {
+			v.add("%s is a check and needs an expression", where)
+		}
+		if c.Kind != "check" && len(c.Properties) == 0 {
+			v.add("%s needs at least one property", where)
+		}
+		for _, p := range c.Properties {
+			v.field(entities, where, "entity", c.Entity, p)
+		}
+		if len(c.Properties) == 0 && entities[c.Entity].Name == "" {
+			v.add("%s applies to entity %q, which is not defined", where, c.Entity)
+		}
+	}
+	return v.err()
+}
+```
 
-### 检查点
+**逐行看 `Parse` & `Validate`：**
+- **`dec.DisallowUnknownFields()`**：手写或模型输出拼错字段名（如把 `primary_key` 写成 `primaryKey`）直接拒绝，不静默忽略。
+- **`len(cols) == 0 || slices.Contains(cols, name)`**：一张刚同步的空表还没有推断出列名，此时允许引用任意列名，避免空表阻断本体保存。
+- **`v.field(...)` 同时接受 `e.PrimaryKey` 或 `e.Properties`**：关系端点常常直接指向主键列，作者无需把主键在 `properties` 里再抄一遍。
 
-在 `my-foundry/ontology/` 中实现 `NormName`、`TableSourceID`、以及 `ontology_versions` 的 CAS 切换 `SetCurrentVersion(ctx, ontID, expectedID, nextID)`：
-1. 对 `NormName` 跑单元测试：验证 `"Northwind Traders, Inc."`、`".NET Core"`、`"İstanbul"`、`"ΟΔΥΣΣΕΥΣ"` 都与规则完全一致。
-2. 模拟两个并发请求同时切换 `current_version_id`，验证只有一个成功，另一个返回 `ErrConflict`。
+## 5.4 手写单元 3：三端逐字符一致的实体名归一化（`FoundryNormName`）
 
-**新的症状出现了**：现在我们彻底搞懂了 `ontology.toml` 和 `mappings.toml` 的结构，但现实中一个业务库可能有 40 张表、300 个字段和上百份文档，全靠人手写 TOML 会累死；而且写完之后，怎么把几十万行表数据和几十份非结构化文档真正抽取并灌进图谱？第 6 章，我们正式接上 **Ontology Agent 协同流水线**！
+Named 实体（`Plan`、`Commitment`）和 `<prop>__nn` 名称索引在 Rust Agent、Go 后端（审核消歧/验证）与 TypeScript 前端（搜索/探索）三处都要算出**完全一致的规范名**。
+
+在 `backend/store/model/foundry_review_decisions.go` 中实现 `FoundryNormName`：
+
+<!-- implement: model-FoundryNormName -->
+
+```go
+func FoundryNormName(name string) string {
+	folded := []rune(norm.NFC.String(strings.Map(func(r rune) rune {
+		if r == '\u0130' {
+			r = 'I'
+		}
+		if r = unicode.ToLower(r); r == 'ς' {
+			r = 'σ'
+		}
+		return r
+	}, norm.NFKC.String(name))))
+	alphanumeric := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.Is(unicode.Other_Alphabetic, r)
+	}
+	var out []rune
+	for i, c := range folded {
+		joinsDot := func() bool {
+			wordStart := len(out) == 0 || out[len(out)-1] == ' '
+			run := 0
+			for j := len(out) - 1; j >= 0 && alphanumeric(out[j]); j-- {
+				run++
+			}
+			return i+1 < len(folded) && alphanumeric(folded[i+1]) && (wordStart || run >= 2)
+		}
+		switch {
+		case alphanumeric(c) || unicode.Is(unicode.M, c) || strings.ContainsRune("+#&@$", c) || c == '.' && joinsDot():
+			out = append(out, c)
+		case len(out) > 0 && out[len(out)-1] != ' ':
+			out = append(out, ' ')
+		}
+	}
+	return strings.TrimSuffix(string(out), " ")
+}
+```
+
+**逐行看 `FoundryNormName` 的精妙之处：**
+- **`NFKC` → 小写（特殊处理 `\u0130` 土耳其带点大写 `İ` 与希腊词尾 `ς → σ`）→ `NFC`**：Go 对 `İ` 做 `ToLower` 不会自动展开成两个码点，先转成 `'I'` 再 `ToLower` 就能和 Rust 的 `to_lowercase()` + 去掉组合点保持 100% 一致！
+- **`joinsDot()` 判断点号保留规则**：
+  - `wordStart` 为真且后跟字母数字 → 保留 **`.NET`** 前导点；
+  - `run >= 2` 且后跟字母数字 → 保留 **`Node.js`**、**`example.com`** 词间点；
+  - 单字母缩写（如 `U.S.` 或 `J.R.` 的 `run == 1`）和英文句末句号 → 折叠为空格！
+
+## 5.5 手写单元 4–5：稳定源标识与文档抽取路由解析
+
+在 `backend/ontologyagent/ask.go` 实现 `TableSourceID`，在 `backend/ontologyagent/routes.go` 实现 `ParseDocumentRoutes`：
+
+<!-- implement: ontologyagent-TableSourceID -->
+
+```go
+func TableSourceID(connectorID, table string) string {
+	sum := sha256.Sum256([]byte(connectorID + "\x00" + table))
+	return "src_" + hex.EncodeToString(sum[:8])
+}
+```
+
+<!-- implement: ontologyagent-ParseDocumentRoutes -->
+
+```go
+func ParseDocumentRoutes(mappingsTOML string) (DocumentRoutes, error) {
+	var mappings map[string]any
+	if _, err := toml.Decode(mappingsTOML, &mappings); err != nil {
+		return DocumentRoutes{}, fmt.Errorf("read mappings: %w", err)
+	}
+	routes := DocumentRoutes{sets: map[string]bool{}}
+	extractions, ok := mappings["extractions"].(map[string]any)
+	if !ok && mappings["extractions"] != nil {
+		return DocumentRoutes{}, fmt.Errorf("extractions must be a table of routes")
+	}
+	for name, value := range extractions {
+		route, ok := value.(map[string]any)
+		if !ok {
+			return DocumentRoutes{}, fmt.Errorf("extractions.%s must be a table", name)
+		}
+		switch documents := route["documents"].(type) {
+		case string:
+			if documents != AllDocuments {
+				return DocumentRoutes{}, fmt.Errorf("extractions.%s.documents is %q, not %q or a list of set ids", name, documents, AllDocuments)
+			}
+			routes.all = true
+		case []any:
+			for _, set := range documents {
+				id, ok := set.(string)
+				if !ok {
+					return DocumentRoutes{}, fmt.Errorf("extractions.%s.documents lists %v, not a set id", name, set)
+				}
+				routes.sets[id] = true
+			}
+		default:
+			return DocumentRoutes{}, fmt.Errorf("extractions.%s.documents must be %q or a list of set ids", name, AllDocuments)
+		}
+	}
+	return routes, nil
+}
+```
+
+**逐行看：**
+- **`connectorID + "\x00" + table`**：用 `\x00`（NUL 字节）分隔防止拼接歧义（`"ab"+"c"` 与 `"a"+"bc"` 绝不碰撞），取前 8 字节哈希拼出 `src_<16位十六进制>`，多个 Postgres 同名表永远不冲突。
+- **`ParseDocumentRoutes`**：严格区分 `documents = "all"` 和 `documents = ["set_1", ...]`，任何其他字符串或非字符串元素立刻报错，后端据此判断一个文档集里的文件是否属于该版本的抽取范围。
+
+## 5.6 手写单元 6：乐观锁 CAS 版本发布与回滚（`store/ontology_versions.go`）
+
+本体版本永远不可变（每次新建递增 `version`）。切换当前版本或回滚到老版本时，必须防并发覆盖，并在**同一事务内**清理与新版本不再兼容的旧审核决策！
+
+在 `backend/store/ontology_versions.go` 实现 `SetCurrentOntologyVersion`：
+
+<!-- implement: store-SetCurrentOntologyVersion -->
+
+```go
+func (s *mysqlDB) SetCurrentOntologyVersion(ctx context.Context, ontologyID, versionID string, expected *string) error {
+	return s.WithTx(ctx, func(txDB Store) error {
+		tx := txDB.(*mysqlDB)
+		err := execOrNotFound(ctx, tx.db, `UPDATE foundry_ontologies SET current_version_id=?
+WHERE id=? AND deleted_at IS NULL AND current_version_id <=> ?`, versionID, ontologyID, expected)
+		if err == ErrNotFound {
+			return ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.pruneFoundryReviewDecisions(ctx, ontologyID, versionID); err != nil {
+			return fmt.Errorf("prune review decisions: %w", err)
+		}
+		return nil
+	})
+}
+```
+
+**逐行看 `SetCurrentOntologyVersion`：**
+- **`current_version_id <=> ?`**：MySQL 空安全等号！第一次发布时 `current_version_id` 是 `NULL`，普通 `= NULL` 永远为假，`<=>` 让“从无到 v1”和“从 v1 切到 v2”统一走一条 CAS SQL；配合第 2 章开的 `ClientFoundRows = true`，未命中即返回 `ErrConflict`（乐观锁冲突）。
+- **同事务调用 `pruneFoundryReviewDecisions`**：如果 v2 删掉了某个属性或实体类型，残留在表里的对应审核决策如果留到加载阶段会导致冲突；发布瞬间原子裁剪，保持全局一致。
+
+## 5.7 本章验收
+
+```bash
+cd "$LEARN/backend"
+go build ./...
+go test ./ontology/... ./store/model -run 'TestFoundryNormName|TestFoundryReviewDecision'
+go test ./ontologyagent -run 'TestTableSourceID|TestParseDocumentRoutes'
+python3 "$UPSTREAM/guide/tools/steps.py" check 05 "$LEARN"
+```
+
+所有单测通过且 `steps.py check 05 "$LEARN"` 匹配！
+
+**新的症状出现了**：现在我们彻底掌握了 `ontology.toml` 与 `mappings.toml` 的结构、校验、归一化和版本发布，但真实企业有几十张表和上百份文档，怎么让 **Ontology Agent** 自动起草多轮草案、自动执行三阶段 `Ingest` / 增量 `Diff Reload` / `$0` 制品重放 `Extract`，同时绝不把模型密钥写进日志、绝不让失去租约的旧 Worker 继续往图库写？第 6 章，我们进入 **Ontology Agent 协同流水线**！

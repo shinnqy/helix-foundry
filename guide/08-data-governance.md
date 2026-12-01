@@ -1,250 +1,451 @@
 # 第 8 章：数据治理闭环（审核回写、自愈审计、自动化 DAG 与细粒度授权）
 
-**上一章留下的问题**：知识图谱已经在 HelixDB 里建起来了，但真实的业务世界是脏的、动态的、有权限边界的：
-1. **抽取歧义与冲突**：文档里的“Northwind”撞车了两家子公司；两份合同写的 `notice_days` 一份 60 天、一份 30 天；某条关键关系的置信度只有 `0.62`，系统不敢贸然直接入图。
-2. **人工修完怎么立刻生效、且不重花钱？** 不能让业务同学每点一次“确认”就把 200 份文档重新调一遍 LLM！
-3. **本体会落后于现实**：文档里反复出现一个新业务关系（比如“由某渠道代理”），但本体里根本没声明这条 Link。
-4. **权限隔离与受控自动化**：受限成员只能看授权的数据源；业务团队希望“每晚同步完自动刷图并更新看板”，但又绝不能让自动化循环触发死循环或绕过人工审批！
+**上一章留下的问题**：知识图谱已经在 HelixDB 里跑起来了，但要让企业放心长期使用，必须把四个治理闭环焊死：
+1. **审核决策原位回写与跨文档别名**：业务同学在审核队列里确认了 `resolve`（消歧）、`prop`（属性冲突选值）、`release`/`withdraw`（放行/撤回暂扣声明），后端怎么把它们校验过滤、毫秒对齐时间戳、推导跨文档 `AliasDecision` 并批量喂给 `GraphWorker` 做 `$0` 原位重放？
+2. **自愈审计（Self-Healing Audit）**：夜间审计每页查 1,000 份文档，遇到大文档触发 60 秒截断怎么自适应降页继续？用户忽略某条建议后，什么条件下重新浮现？
+3. **受控自动化工作流（`automation` DAG）**：怎么从拓扑上彻底消灭环路和孤立不可达节点？
+4. **数据源级细粒度授权（`access.Grants`）**：如何不复制图库，精准算出受限成员能看哪些表/文档、**哪些属性因为来历涉及未授权文档必须扣留（`Withheld`）**，并在异步问答跑完后复验权限是否中途缩水？
 
-**本章要回答**：Helix Foundry 是如何用**审核决策原位回写 + 跨文档别名**、**自愈审计（Heal）**、**防环自动化 DAG**和**数据源级细粒度授权（Grants/Visibility）**构成完整的数据治理闭环的？
+**本章的做法**：亲手实现这四条治理防线对应的 **7 个核心后端生产函数**。
 
 ```text
-先看哪一层要改：
-api/reviews*.go     新建    审核列表分页 + 5 类决策落盘（StatementHash 防篡改 + AskingQuery 跨文档广播）
-GraphWorker         扩展    支持 kind="resend" 原位回写决策（max_usd=0 零费用重放！）
-HealWorker          新建    分页调 Agent.Audit + 自适应页减半 + 2 倍支持/新拼写重新浮现
-automation/         新建    严格 DAG 拓扑校验（Kahn 算法）、防自环、链深<=3、动作白名单
-access/             新建    默认拒绝 gRPC 拦截器 + 数据源级 Grants + 部分 Load 可见性与属性扣留
+先看哪一层要改（第 8 章 7 个手写单元）：
+backend/workers/foundry-graph-worker/decisions.go  → (*runner).decisions       分页装载 5 类决策、毫秒截断排序、生成跨文档 Alias
+backend/store/model/foundry_heal.go                → (*FoundryHealFinding).Next 聪明忽略状态机（2 倍支持或新拼写重新浮现）
+backend/workers/foundry-heal-worker/run.go         → (*runner).audit           自适应页减半（60s 截断折半）+ 写任务礼让中止
+backend/automation/spec.go                         → (Spec).topological        Kahn 拓扑排序（精准区分成环 vs 不可达）
+backend/access/grants.go                           → (Grants).Covers           判断授权是否完整覆盖整份 Load
+                                                   → (Grants).Part             计算部分 Load 可见性 + 属性扣留 Withheld
+                                                   → (Part).Holds              运行期撤权复验（防止权限缩小后延迟泄漏）
 ```
 
 ## 本章任务卡
 
 | | |
-|---|---|
-| **要解决什么** | 建立“人机协同纠错 → 自动发现模型缺口 → 受控定时编排 → 最小权限读取”的完整企业级数据治理体系 |
-| **要实现什么** | 5 类 `FoundryReviewDecision` 与 `resend` 原位回写、审核队列 ROI 排序、`HealWorker` 自适应分页审计、`automation.Spec` DAG 校验、`access.Grants` 部分可见性裁剪 |
-| **要调用什么** | HelixDB 直读 `FoundryReview` / `AskingQuery`、`Extract` 决策重放、`Agent.Audit`、Kahn 拓扑排序、`access.Part.Holds` 撤权复验 |
-| **为什么这样做** | 审核决策与当前 Load 的 S3 制品联动，做到“点一下、$0 费用、跨文档秒级原位生效”；自愈审计把分散的抽取遗漏聚合成可执行的本体迭代建议；权限在读取层按源动态裁剪，无需按部门复制多套图库 |
+| --- | --- |
+| **要解决什么** | 打通“人工纠错 `$0` 跨文档生效 → 夜间自适应自愈审计 → 防环自动化编排 → 细粒度数据源授权与撤权安全”的治理闭环 |
+| **要实现什么** | `graphworker-decisions`、`heal-Finding-Next`、`heal-audit`、`automation-topological`、`access-Grants-Covers`、`access-Grants-Part`、`access-Part-Holds`（7 个生产函数） |
+| **要调用什么** | `FoundryDecisionTypes`/`Extractable`、`FoundryHealSpellings`、`Agent.Audit`、Kahn 拓扑排序、`Grants`/`Holdings`/`PropRef` |
+| **为什么这样做** | 治理不是事后补丁：审核决策绑定版本与文档来源，直接联动 `access.Withheld` 权限裁剪；自愈审计自动适应超大文档且礼让写任务，保证治理绝不拖垮主业务 |
 
-## 8.1 审核队列与 5 类决策原位回写（`reviews` + `resend`）
+## 8.1 准备本章工作区
 
-第 7 章里，Ontology Agent 在抽取文档遇到不确定情况时，没有乱写图谱，而是写下了 **`FoundryReview`** 节点（通过 `FOUNDRY_CONCERNS` 连向相关实体，通过 `FOUNDRY_FROM_SECTION` 连向原文段落）。
-
-### 1. 五类核心决策（`backend/store/model/foundry_review_decisions.go`）
-
-业务人员在审核页面看到的卡片分成三类，对应落进 MySQL `foundry_review_decisions` 的 **5 种决策原语**：
-
-| 卡片类型 | 触发 `FoundryReview.reason` | 决策 Kind | 做什么 | 是否立刻原位回写？ |
-|---|---|---|---|---|
-| **名称消歧卡 (`NameCard`)** | `unresolved`、`ambiguous`、`collision`、`identifier_conflict` | `resolve` | 指定目标 `EntityKey`（核验活在当前 Load），或标 `NotInData=true` | **是！** 立刻入队 `resend`；并自动推导跨文档 `alias` |
-| **弱绑定复核** | `adjudicated`、`legal_form`、`part_name`、`own_name` | `resolve` | 覆盖引擎此前按弱规则绑定的结果 | 存盘，下次 Load 时生效 |
-| **属性冲突卡 (`ValueCard`)** | `prop_conflict` | `prop` | 选定权威标量值（严格按 `PropType` 校验，不隐式强转；`null` 表示清空）并记录来源 `DocumentIDs` | **是！** 立刻入队 `resend`（删决策则立即撤回） |
-| **暂扣声明卡 (`ClaimCard`)** | `low_confidence`、`unverified`、`conflict`（仅限 `cardinality="one"` 边） | `release` / `reject` / `withdraw` | `release` 放行写边；`reject` 本地忽略永不发给引擎；删除已放行的决策自动转为 `withdraw` 回滚边并重新挂起 | `release`/`withdraw` **是！**（4.17.0+ 直接从暂存审核节点写入，0 模型调用！） |
-
-**三个极度老练的细节（照搬自 `backend/api/review_decisions.go` & `backend/workers/foundry-graph-worker/decisions.go`）：**
-
-1. **用 `StatementHash` 防 TOCTOU（检查与使用间篡改）**：
-   放行一条暂扣声明（`release`）时，后端把 `SHA-256(link + "\x1f" + statement)` 存进决策。万一文档被替换导致同一位置声明内容变了，重放时哈希对不上就不会误放行！
-2. **一处消歧、全库跨文档生效（`AliasDecision` + `AskingQuery`）**：
-   假设 15 份会议纪要里都提到了 `"Northwind"` 且都处于 `ambiguous` 待审状态。业务同学只要在**第 1 份文档**里点击确认 `"Northwind" → Account(sACC-007)`：
-   - 后端立刻用第 7 章写过的 `ontologyagent.AskingQuery(loadID, "Account", "northwind")` 直查 HelixDB，一次性捞出所有正在问这个名字的 15 份 `doc_id`！
-   - 把它们全部加入 `resend` 任务，由 `GraphWorker` 把 `resolve` 决策在内存中派生为 **`alias` 决策**（并用 `pkg/namewords` 按词过滤，只给文本里出现该词的文档下发对应别名），以 **`max_usd = 0`** 重放 S3 里保存好的抽取制品——**花 0 分钱，一秒把 15 份文档里的悬空关系全部自动连上！**
-3. **审核队列按“每做一次决策能解锁多少条事实”排序（`src/web/areas/reviews/queue.ts`）**：
-   如果 `"Northwind"` 卡住了 8 条声明（`blocked = 8`），另外还有 2 条低置信度声明待审，那么解开 `"Northwind"` 这 1 个名字就能解锁大量事实！前端的排序公式极简洁：
-
-```ts
-// NameCard：每次决策平均解锁的事实数 = (blocked + held.length) / (1 + held.length)
-// ClaimCard / ValueCard：每次决策解锁 1 条事实
-// 优先排高 ROI 卡片，让人类审核员把有限的精力花在杠杆最高的地方！
+```bash
+python3 "$UPSTREAM/guide/tools/steps.py" support 08 "$LEARN"
+python3 "$UPSTREAM/guide/tools/steps.py" files 08 | grep "^edit"
 ```
 
-*(同时，审核队列每排 9 张高优先级卡片就会悄悄插进 1 张随机分层抽样卡片——这正是第 11 章用来无偏测量抽取准确率的神器！)*
+## 8.2 审核队列 5 类决策与跨文档别名：`decisions`（`foundry-graph-worker/decisions.go`）
 
----
+用户在审核页面提交的 5 类决策（`resolve`、`prop`、`release`、`reject`、`withdraw`）落进 MySQL 后，由 `GraphWorker` 在执行 `Extract` 或 `resend`（`max_usd = 0`）前通过 `(*runner).decisions` 统一组装下发。
 
-## 8.2 自愈审计（Self-Healing Audit：`HealWorker`）
+在 `backend/workers/foundry-graph-worker/decisions.go` 实现 `decisions`：
 
-人工审核解决的是“单条实例的歧义”，但如果**本体本身有结构性缺失**——比如最近 10 份合同里反复抽出 `"partnered_with"` 这种关系，而 `ontology.toml` 里根本没定义这个 Link——单靠审单条记录永远修不好。
-
-本项目在 `backend/workers/foundry-heal-worker/run.go` 实现了一套自动发现本体缺口的**自愈审计流水线**：
-
-```text
-Load 变为 current 或每晚定时触发
-  │
-  ▼
-HealWorker 认领一个本体（租约每 lease/3 续约，最长跑 4 小时）
-  │  • 若检测到该本体启动了新的 GraphJob → 立刻优雅中止（不和写任务抢资源）
-  ▼
-按页调 Agent.Audit(docIDs, ingestRowErrors)（初始每页 1000 份带审核项的文档）
-  │  • 自适应页减半（Adaptive Page Halving）：
-  │    如果单页碰到 Agent 60s 墙钟截断 (len(result.Cut) > 0)：
-  │      pageSize = max(1, len(ids)/2)，原地从同一游标减半重试！
-  │    顺利跑完后再逐步翻倍恢复吞吐！
-  ▼
-归并 5 类 Finding（按 SHA-256 Fingerprint 去重，至少出现在 2 份文档才展示，Top 20）：
-  • unmatched    —— 文档反复提到的未声明关系（汇总所有不同拼写 spellings）
-  • unresolved   —— 反复无法对齐的高频实体名
-  • clash        —— 高频碰撞/歧义（ambiguous / identifier_conflict / collision）
-  • row_errors   —— 结构化表映射编译或外键断链错误
-  • source_drift —— 源表新增或删除列
-```
-
-### 巧妙的“聪明忽略（Smart Dismissal）”状态机（`backend/store/model/foundry_heal.go`）
-
-如果用户觉得某条自愈建议目前不需要管，点了“忽略（Dismiss）”，后台怎么避免下一次夜间审计又把它弹出来烦人、同时又不会错过真正恶化的情况？
-
-看 `FoundryHealFinding.Next` 的逻辑：忽略时记下当时的支撑文档数 `SupportAtDismissal` 和拼写集合 `Spellings`。后续审计中，只要**同时满足**以下两条就继续保持忽略：
-1. 支撑文档数还没涨到 **`2 × SupportAtDismissal`**；
-2. 没有出现**新的规范拼写**！
-
-一旦支撑量翻倍或者出现了新拼写，建议就会自动重新浮现到 Suggestions 页面，并且用户点击“一键采纳”时，前端（`src/web/areas/suggestions/model.ts`）会直接把它组装成带上下文的 `Brief` 提示词送进下一轮 Ontology 生成！
-
----
-
-## 8.3 受控自动化工作流（`automation` DAG）
-
-业务团队自然希望把“数据同步 → 刷新图谱 → 让 Founder 助手分析异常 → 刷新公开看板 / 发通知”串成定时或事件驱动的自动化流程。
-
-*(代码命名提醒：在 Go 源码里，`backend/automation/` 是面向用户的画布“Workflow”；而 `foundry_workflows` 是用于第 11 章效果评测的“Use Case”。)*
-
-自动化最怕两件事：**一是不小心配出死循环（同步完触发刷图，刷图又触发同步，把云账单刷爆）**，**二是 AI 步骤在无人批准下偷偷改数据或发公开链接**。
-
-本项目 `backend/automation/spec.go` 与 `backend/workers/foundry-automation-worker/task.go` 用五把硬锁彻底封死风险：
-
-文件：`automation/dag.go`
-
-<!-- file: automation/dag.go -->
+<!-- implement: graphworker-decisions -->
 
 ```go
-package automation
-
-import (
-	"errors"
-	"fmt"
-)
-
-const (
-	MaxNodes      = 50
-	MaxEdges      = 100
-	MaxChainDepth = 3 // 跨自动化串联最多 3 层，防止 A→B→A 间接死循环
-)
-
-type Node struct {
-	ID   string
-	Kind string // "trigger" | "action" | "condition" | "assistant" | "notify"
-	Op   string // action 节点的操作名：仅限 "sync_connector" | "create_load" | "publish_dashboard"
-	TargetID string
-}
-
-type Edge struct {
-	From, To string
-	Branch   string // "" | "true" | "false"（仅 condition 节点出边允许）
-}
-
-// ValidateDAG 用 Kahn 拓扑排序校验：恰有 1 个入口、无环、所有节点可达、无直接自环。
-func ValidateDAG(nodes []Node, edges []Edge, triggerTargetID, triggerKind string) ([]string, error) {
-	if len(nodes) == 0 || len(nodes) > MaxNodes || len(edges) > MaxEdges {
-		return nil, errors.New("automation: invalid node or edge count")
+func (r *runner) decisions(ctx context.Context, job *model.FoundryGraphJob, ontologyTOML string, docs []ontologyagent.ExtractDocument,
+	a *attempt) ([]ontologyagent.ExtractDecision, error) {
+	types, err := model.FoundryDecisionTypes(ontologyTOML)
+	if err != nil {
+		return nil, permanent("the version has invalid ontology TOML", err)
 	}
-	byID := make(map[string]Node, len(nodes))
-	inDeg := make(map[string]int, len(nodes))
-	adj := make(map[string][]string, len(nodes))
-	var triggerID string
-
-	for _, n := range nodes {
-		if _, dup := byID[n.ID]; dup {
-			return nil, fmt.Errorf("duplicate node %q", n.ID)
+	ids := make([]string, 0, len(docs))
+	sent := map[string]bool{}
+	for _, d := range docs {
+		ids = append(ids, d.DocID)
+		sent[d.DocID] = true
+	}
+	var out []ontologyagent.ExtractDecision
+	// kinds counts the decisions listed so far of each kind.
+	kinds := map[model.FoundryReviewDecisionKind]int{}
+	add := func(d ontologyagent.ExtractDecision) error {
+		out = append(out, d)
+		if kinds[d.Kind]++; kinds[d.Kind] > maxKindDecisions {
+			return tooLarge(fmt.Sprintf("this extract needs more than %d review decisions of one kind; reduce its documents or decisions", maxKindDecisions), nil)
 		}
-		byID[n.ID] = n
-		if n.Kind == "trigger" {
-			if triggerID != "" {
-				return nil, errors.New("must have exactly one trigger node")
+		if len(out) > maxExtractDecisions {
+			return tooLarge(fmt.Sprintf("this extract needs more than %d review decisions; reduce its documents or decisions", maxExtractDecisions), nil)
+		}
+		return nil
+	}
+	// claims are the releases and withdraws listed so far, by id.
+	claims := map[string]bool{}
+	after, stale := "", 0
+	for {
+		page, err := r.db.ListFoundryLoadDecisions(ctx, job.LoadID, after, ids, 1000)
+		if err != nil {
+			return nil, retry("could not read review decisions; Helix will retry", err)
+		}
+		for _, d := range page {
+			if !d.Extractable(types) {
+				stale++
+				continue
 			}
-			triggerID = n.ID
-		}
-		// 防直接自环：监听某连接器同步完成的自动化，禁止内部再执行该连接器的 sync_connector！
-		if n.Kind == "action" {
-			if triggerKind == "sync_finished" && n.Op == "sync_connector" && n.TargetID == triggerTargetID {
-				return nil, errors.New("self-loop: action cannot trigger its own sync_finished")
+			// decided_at is NOT NULL: a zero time is a broken row, not a time to send.
+			if d.DecidedAt.IsZero() {
+				return nil, permanent(fmt.Sprintf("review decision %s has no decision time", d.ID), nil)
 			}
-			if triggerKind == "load_ready" && n.Op == "create_load" && n.TargetID == triggerTargetID {
-				return nil, errors.New("self-loop: action cannot trigger its own load_ready")
+			decision := ontologyagent.ExtractDecision{Kind: d.Kind, Type: d.Type, EntityKey: d.EntityKey, DecisionID: d.ID, DecidedAt: d.DecidedAt.UTC()}
+			switch d.Kind {
+			case model.FoundryReviewResolve:
+				if !sent[*d.DocID] {
+					continue
+				}
+				decision.DocID, decision.NormName = *d.DocID, *d.NormName
+			case model.FoundryReviewProp:
+				decision.Prop, decision.Value = *d.Prop, d.Value
+			case model.FoundryReviewReject:
+				// No load's list holds one: it is a person's word to the
+				// site, and the engine knows no such decision.
+				continue
+			case model.FoundryReviewRelease, model.FoundryReviewWithdraw:
+				// A withdraw is the release as it was sent (contract 4.16.0),
+				// time included: the engine takes back what that decision
+				// wrote. One id is one decision, and the engine refuses a
+				// request naming one as both; the list holds one row an id.
+				if !sent[*d.DocID] {
+					continue
+				}
+				if claims[d.ID] {
+					return nil, permanent(fmt.Sprintf("review decision %s is listed twice", d.ID), nil)
+				}
+				claims[d.ID] = true
+				decision.DocID, decision.ClaimKey, decision.StatementHash = *d.DocID, *d.ClaimKey, *d.StatementHash
+				decision.Section, decision.Start, decision.End = d.ClaimSpan.Section, d.ClaimSpan.Start, d.ClaimSpan.End
+				// From contract 4.14.0 the last decided of a link's approvals
+				// is its decision, on a link that holds one value, and an
+				// undated quote's decision takes effect from when it was
+				// decided. The engine keeps a written
+				// approval's time to the millisecond and ranks the one it
+				// writes by the time sent, so sent to the millisecond two
+				// approvals rank alike whichever is written first.
+				decision.DecidedAt = decision.DecidedAt.Truncate(time.Millisecond)
 			}
-		}
-	}
-	if triggerID == "" {
-		return nil, errors.New("missing trigger node")
-	}
-	for _, e := range edges {
-		src, ok1 := byID[e.From]
-		_, ok2 := byID[e.To]
-		if !ok1 || !ok2 {
-			return nil, errors.New("edge references unknown node")
-		}
-		if e.Branch != "" && src.Kind != "condition" {
-			return nil, errors.New("branch edge only allowed from condition node")
-		}
-		adj[e.From] = append(adj[e.From], e.To)
-		inDeg[e.To]++
-	}
-	if inDeg[triggerID] != 0 {
-		return nil, errors.New("trigger node cannot have incoming edges")
-	}
-	// Kahn 拓扑排序：从唯一 trigger 出发，顺便同时校验“无环”与“全部可达”！
-	queue := []string{triggerID}
-	var order []string
-	for len(queue) > 0 {
-		u := queue[0]
-		queue = queue[1:]
-		order = append(order, u)
-		for _, v := range adj[u] {
-			inDeg[v]--
-			if inDeg[v] == 0 {
-				queue = append(queue, v)
+			if err := add(decision); err != nil {
+				return nil, err
 			}
 		}
+		if len(page) < 1000 {
+			break
+		}
+		next := page[len(page)-1].ID
+		if next <= after {
+			return nil, permanent("review decision paging did not advance", nil)
+		}
+		after = next
 	}
-	if len(order) != len(nodes) {
-		return nil, errors.New("graph contains a cycle or unreachable nodes")
+	// The earliest decided of each type, name and entity the documents write.
+	earliest := map[[3]string]*model.FoundryReviewDecision{}
+	for _, doc := range docs {
+		for _, d := range a.aliases[doc.DocID] {
+			k := [3]string{d.Type, *d.NormName, *d.EntityKey}
+			if e := earliest[k]; e == nil || d.DecidedAt.Before(e.DecidedAt) || d.DecidedAt.Equal(e.DecidedAt) && d.ID < e.ID {
+				earliest[k] = d
+			}
+		}
 	}
-	return order, nil
+	aliases := slices.SortedFunc(maps.Values(earliest), func(x, y *model.FoundryReviewDecision) int { return strings.Compare(x.ID, y.ID) })
+	for _, d := range aliases {
+		if !d.Fits(types) {
+			stale++
+			continue
+		}
+		if d.DecidedAt.IsZero() {
+			return nil, permanent(fmt.Sprintf("review decision %s has no decision time", d.ID), nil)
+		}
+		// An alias may take its resolve's id: the engine holds ids apart
+		// only among releases and withdraws.
+		if err := add(ontologyagent.ExtractDecision{Kind: ontologyagent.AliasDecision, Type: d.Type, NormName: *d.NormName, EntityKey: d.EntityKey,
+			DecisionID: d.ID, DecidedAt: d.DecidedAt.UTC()}); err != nil {
+			return nil, err
+		}
+	}
+	if stale > 0 {
+		log.From(ctx).Info("graph job: left out review decisions the version no longer takes", "job", job.ID, "count", stale)
+	}
+	if len(aliases) > 0 {
+		log.From(ctx).Info("graph job: sends aliases its documents write", "job", job.ID, "load", job.LoadID, "count", len(aliases))
+	}
+	return out, nil
 }
 ```
 
-除了上面的静态 DAG 校验，运行期还有四道保险：
-1. **必须由真实登录人在界面点 `:approve`**：MCP 工具可以帮用户起草自动化，但永远不能审批；一旦修改了任何步骤，必须重新点击批准。
-2. **闭集动作白名单**：自动运行只允许 `sync_connector`、`create_load`、`publish_dashboard`（且 `publish_dashboard` 只能重刷已经公开发布的同一个版本，绝不把未发布的新草稿自动公之于众！）。
-3. **跨自动化链深追踪（`started_by_automation_run_id` + `automation_chain_depth`）**：每次动作触发的同步/加载都会记录“是哪条自动化链引发的”，超过 3 层或绕回自身时直接记录 `skipped`。
-4. **先标 `executing` 再执行动作（防崩溃双跑）**：动作步骤先落库标记 `executing`，再调外部动作；如果中途崩溃重启，该步骤直接判失败而不重跑，避免重复触发重型加载。
+**逐行看 `decisions()` 的四个工业级细节：**
+1. **`!d.Extractable(types)` 静默跳过旧版本不兼容的决策**：防止一次版本变更后残留的脏决策把整个 `Extract` 批次炸毁。
+2. **`decision.DecidedAt.Truncate(time.Millisecond)`**：在单值边（`cardinality = "one"`）上引擎按决策时间排序取代冲突边，而图库存储精度为毫秒；提前截断到毫秒保证“无论先写 A 再写 B 还是先写 B 再写 A”，最终胜出结果 100% 确定！
+3. **`tooLarge` 错误驱动上层 `sendSplit` 自动折半拆批**：当单批决策超过 `10,000/类` 或 `50,000/总计` 时返回 `tooLarge`，调用方会把文档批次一分为二递归发送，永不撑爆单次 gRPC 消息！
+4. **跨文档 `AliasDecision` 取 `(Type, NormName, EntityKey)` 中最早的一次决策**：同一实体别名在多份文档中被人工确认过时，只发最早那一条，且由 `a.aliases[doc.DocID]`（经 `pkg/namewords` 按词匹配过滤）精准定向下发！
 
----
+## 8.3 自愈审计：聪明忽略状态机与自适应页减半
 
-## 8.4 数据源级细粒度授权与部分可见性（`access`）
+在 `backend/store/model/foundry_heal.go` 实现 `(*FoundryHealFinding).Next`，在 `backend/workers/foundry-heal-worker/run.go` 实现 `(*runner).audit`：
 
-最后看一个非常漂亮的企业治理设计：**如果同一个 Acme 本体融合了 `support_tickets`（工单）、`invoices`（财务账单）和 `customer_documents`（高管合同），如何让客服团队（受限成员 / Agent 服务密钥）只查得到工单，完全看不到账单和合同，且不用建两套图谱？**
+<!-- implement: heal-Finding-Next -->
 
-本项目在 `backend/access/` 做了三层严丝合缝的控制：
+```go
+func (stored *FoundryHealFinding) Next(seen FoundryHealSeen, loadID, versionID string) *FoundryHealFinding {
+	open := &FoundryHealFinding{
+		Fingerprint: seen.Fingerprint, Kind: seen.Kind, Status: FoundryHealOpen, LoadID: loadID, BaseVersionID: versionID,
+		Finding: seen.Finding, Support: seen.Support, Sources: seen.Sources,
+	}
+	if stored == nil {
+		if !seen.Shown() {
+			return nil
+		}
+		return open
+	}
+	open.OntologyID = stored.OntologyID
+	switch stored.Status {
+	case FoundryHealOpen, FoundryHealSuperseded:
+		return open
+	case FoundryHealDismissed:
+		dismissedWith := FoundryHealSpellings(stored.Finding)
+		respelled := slices.ContainsFunc(FoundryHealSpellings(seen.Finding), func(s string) bool { return !slices.Contains(dismissedWith, s) })
+		if stored.Dismissal == nil || seen.Support >= 2*stored.Dismissal.Support || respelled {
+			return open
+		}
+	}
+	kept := *stored
+	kept.LoadID, kept.BaseVersionID, kept.Support, kept.Sources = loadID, versionID, seen.Support, seen.Sources
+	return &kept
+}
+```
 
-1. **默认拒绝（Deny-by-Default）gRPC 拦截器（`backend/api/access.go` + `access/rules.go`）**：
-   每个 gRPC 方法都必须在闭集映射 `rules[FullMethodName]` 中显式声明权限规则（`Deny` | `Workspace` | `Ontology` | `Workflows`），**单元测试会直接拦截任何忘了配规则的新增接口**！受限成员（Grantee）对所有写操作、审核、自愈建议、自动化、连接器、设置一律 `Deny`。
-2. **精确计算部分可见性 `Grants.Part(Holdings)`（`backend/access/grants.go`）**：
-   授权粒度精确到 4 种源：`TargetConnector`、`TargetTable`、`TargetDocumentSet`、`TargetEnrichment`。
-   当受限成员读取或提问某个 Load 时，后端不直接把整个 Load 暴露给他，而是算出一个 `Visibility` 传给 Ontology Agent：
-   - 允许读哪些表、哪些文档集；
-   - **属性级扣留（`Withheld []PropRef`）**：极其细腻的细节！如果 `Account.notice_days` 的值是管理员通过 `prop_conflict` 决策从某份**未授权给该成员的合同文档**选出来的（还记得 8.1 节我们在 `FoundryReviewDecision` 里存了 `DocumentIDs` 吗？就是为这里准备的！），`Withheld` 就会把 `Account.notice_days` 精确遮蔽掉！
-3. **运行期中途撤权安全（`Part.Holds(before)`）**：
-   如果一个受限成员在 `10:00:00` 发起了一个耗时 15 秒的多步 `Ask` 提问，而管理员在 `10:00:05` 撤销了他对某张表的权限：Worker 在问题跑完落盘前会再次检查 `still.within(held)`——发现权限缩小了，**直接丢弃答案并报错**，绝不发生权限撤销后的延迟泄漏！
+<!-- implement: heal-audit -->
 
-### 走一遍：一个受限客服成员提问 Acme 本体
+```go
+func (r *runner) audit(ctx context.Context, due model.FoundryHealDue, runID string, started time.Time) (audited, error) {
+	var a audited
+	infoCtx, cancelInfo := context.WithTimeout(ctx, agentReadyWait)
+	info, err := r.agent.Info(infoCtx)
+	cancelInfo()
+	if err != nil {
+		return a, fmt.Errorf("the ontology agent is unavailable: %w", err)
+	}
+	if info.GetContractVersion() != ontologyagent.ContractVersion {
+		return a, fmt.Errorf("the ontology agent speaks contract %s, not %s", info.GetContractVersion(), ontologyagent.ContractVersion)
+	}
+	load := due.Load
+	version, err := r.db.GetOntologyVersion(ctx, due.OntologyID, load.VersionID)
+	if err != nil {
+		return a, fmt.Errorf("read the load's version: %w", err)
+	}
+	var def ontologyagent.Definition
+	if err := json.Unmarshal(version.Definition, &def); err != nil || version.Format != model.OntologyFormatAgentBundle {
+		return a, fmt.Errorf("the load's version is not an ontology agent draft: %v", err)
+	}
+	// A load's ingest report is its load job's, whose id is the load's.
+	var rows *ontologyagent.AuditRows
+	switch job, err := r.db.GetFoundryGraphJob(ctx, due.OntologyID, load.ID); {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		return a, fmt.Errorf("read the load's job: %w", err)
+	default:
+		rows = ontologyagent.IngestRowErrors(job.Report)
+	}
+	t, err := r.open(ctx, due)
+	if err != nil {
+		return a, fmt.Errorf("reach the ontology's database: %w", err)
+	}
+	defer t.close()
 
-1. 客服小王只有 `support_tickets` 和 `contacts` 的读取授权（没有 `invoices` 和 `customer_documents`）。
-2. 小王打开本体页面，`Read` 附带 `Visibility` 发出 `{"view":{}}` 请求，引擎动态裁剪 `ontology.toml`：小王根本看不到 `Invoice` 和 `Commitment` 类型，也看不到 `Account.notice_days`！
-3. 小王提问“哪些客户最近工单最多？”——`Ask` 在裁剪后的视图下正常返回答案与工单行引用；如果他问“Northwind 欠了多少账单？”，引擎返回诚实的 `cannot_answer`（不会泄露任何财务数字）。
+	request := ontologyagent.AuditRequest{
+		Database: t.database, Load: load.ID, OntologyTOML: def.OntologyTOML, OntologyVersion: load.OntologyVersion(),
+		MappingsTOML: def.MappingsTOML, Helix: t.helix, Rows: rows,
+	}
+	for after, size := "", r.pageSize; ; {
+		if a.pages > 0 && time.Since(started) >= r.maxRun {
+			a.stopped = true
+			return a, nil
+		}
+		ids, err := r.db.ListFoundryHealDocuments(ctx, load.ID, after, size)
+		if err != nil {
+			return a, err
+		}
+		if len(ids) == 0 && request.Rows == nil {
+			return a, nil
+		}
+		request.RequestID, request.DocIDs = runID+":"+strconv.Itoa(a.pages), append([]string{}, ids...)
+		result, err := r.page(ctx, request)
+		a.pages++
+		if err != nil {
+			return a, err
+		}
+		switch changed, err := r.db.FoundryHealLoadChanged(ctx, runID, due.OntologyID, load.ID); {
+		case err != nil:
+			return a, err
+		case changed:
+			a.stopped = true
+			return a, nil
+		}
+		if len(result.Cut) > 0 {
+			pages.WithLabelValues("cut").Inc()
+			a.cuts++
+			if len(ids) <= 1 {
+				a.stopped = true
+				return a, nil
+			}
+			size = max(1, len(ids)/2)
+			continue
+		}
+		pages.WithLabelValues("done").Inc()
+		if err := a.sums.Add(result.Findings); err != nil {
+			return a, err
+		}
+		if request.Rows != nil {
+			a.rowsMeasured, request.Rows = result.RowsMeasured, nil
+		}
+		if len(ids) < size {
+			return a, nil
+		}
+		after, size = ids[len(ids)-1], min(r.pageSize, 2*size)
+	}
+}
+```
 
-### 检查点
+**逐行看自愈审计的两个亮点：**
+- **`Next` 的聪明忽略**：用户点过 Dismiss 后，只有当新证据支撑量达到**忽略时的 2 倍**（`seen.Support >= 2*stored.Dismissal.Support`）或发现了**新的规范拼写**（`respelled`）时才重新弹出，既不反复打扰用户，又不放过迅速恶化的本体缺口！
+- **`audit` 的 AIMD 自适应分页**：每页一结束先调 `FoundryHealLoadChanged` 检查该本体是否新起了图谱写任务（是则立刻让路停下）；如果单页碰到 60 秒墙钟截断（`len(result.Cut) > 0`），不丢进度，直接把 `size = max(1, len(ids)/2)` 折半原地重试；恢复通畅后再 `min(r.pageSize, 2*size)` 倍增回升！
 
-1. 给 `ValidateDAG` 写三个单测：合法线性/分支 DAG 通过、带环图报错、监听 `sync_finished(connA)` 且动作含 `sync_connector(connA)` 报 `self-loop`。
-2. 模拟一条 `FoundryReviewDecision(kind="resolve")`：确认写入后能通过 `AskingQuery` 查出同 Load 下询问该名字的其他文档并触发 `max_usd=0` 的 `resend` 任务。
-3. 模拟一条被忽略的 `FoundryHealFinding(SupportAtDismissal=3)`：下次审计 `support=5` 时保持隐藏；`support=6`（达到 2 倍）或新增未见拼写时自动重新激活。
+## 8.4 受控自动化 DAG 拓扑校验：`topological`（`automation/spec.go`）
 
-**新的症状出现了**：图谱已经建好、也在持续治理中，但现在 HelixDB 里躺着几万个节点和几十万条边——还有 `FoundryEvidence`、`FoundryReview`、`account_name__nn` 一堆内部元数据。业务人员怎么在浏览器里流畅地探索图谱、查实时 Datalog 规则证明、按表格分页筛选、点击引文精准高亮到 PDF/Markdown 原文，同时绝不因为点到一个有 6 万条边的超级节点（比如 `"Enterprise Plan"`）把浏览器和 HelixDB 一起打挂？第 9 章，我们攻克**图探索、有界表格与文档溯源高亮**！
+在 `backend/automation/spec.go` 实现 `(Spec).topological`，确保所有用户编排的自动化工作流严格无环、全部节点从唯一 Trigger 可达，且能用人话告诉用户具体是哪个节点“成了环”还是“没连上”：
+
+<!-- implement: automation-topological -->
+
+```go
+func (s Spec) topological(trigger string) ([]string, error) {
+	in := map[string]int{}
+	for _, e := range s.edges {
+		in[e.To]++
+	}
+	ready := []string{trigger}
+	var order []string
+	for len(ready) > 0 {
+		id := ready[0]
+		ready = ready[1:]
+		order = append(order, id)
+		for _, n := range s.nodes {
+			if !slices.ContainsFunc(s.edges, func(e Edge) bool { return e.From == id && e.To == n.ID }) {
+				continue
+			}
+			if in[n.ID]--; in[n.ID] == 0 {
+				ready = append(ready, n.ID)
+			}
+		}
+	}
+	if len(order) == len(s.nodes) {
+		return order, nil
+	}
+	// What the walk never reached is in a cycle, or out of the trigger's reach.
+	for _, n := range s.nodes {
+		if slices.Contains(order, n.ID) {
+			continue
+		}
+		if s.reaches(trigger, n.ID) {
+			return nil, fmt.Errorf("node %s is in a cycle: a workflow's edges go one way", n.ID)
+		}
+		return nil, fmt.Errorf("node %s isn't reached from the trigger: connect it", n.ID)
+	}
+	panic("automation: a node is missing from the order")
+}
+```
+
+**逐行看 `topological`：**
+- Kahn 算法从 `trigger` 出发遍历完成后，若 `len(order) < len(s.nodes)`，对未入队节点再做一次 `s.reaches(trigger, n.ID)`——能从 trigger 走到却入度降不到 0 的，100% 在环里；根本走不到的，则是孤立未连线的节点！直接给出精准可修复的提示文案。
+
+## 8.5 数据源级细粒度授权与部分 Load 裁剪（`access/grants.go`）
+
+如何在**不复制多套图谱**的前提下，让受限成员只看到他被授权的那几张表和文档集？更棘手的是：如果 `Account.notice_days` 是管理员从一份**未授权给该成员的合同**里选出来的属性冲突决策值，怎么防止通过属性泄露机密？
+
+在 `backend/access/grants.go` 实现 `Covers`、`Part` 和 `Holds`：
+
+<!-- implement: access-Grants-Covers -->
+
+```go
+func (g Grants) Covers(in Inputs) bool {
+	m := g.Missing(in)
+	holds := len(in.Tables)+len(in.Sets) > 0 || in.Enrichment
+	return holds && len(m.Tables)+len(m.Sets)+len(m.DecisionSets) == 0 && !m.Enrichment && !m.Uncoverable && !m.Unknown
+}
+```
+
+<!-- implement: access-Grants-Part -->
+
+```go
+func (g Grants) Part(h Holdings) Part {
+	out := Part{Enrichment: h.Enrichment && g.enrichment, AllDocuments: len(h.Documents) > 0}
+	addSet := func(s SetRef) {
+		if !slices.Contains(out.Sets, s) {
+			out.Sets = append(out.Sets, s)
+		}
+	}
+	for _, t := range h.Tables {
+		if g.CoversTable(t) {
+			out.Tables = append(out.Tables, t)
+		}
+	}
+	for _, f := range h.Files {
+		if g.CoversSet(f.Set) {
+			out.Files = append(out.Files, f.ID)
+			addSet(f.Set)
+		}
+	}
+	for _, d := range h.Documents {
+		if g.CoversSet(d.Set) {
+			out.Documents = append(out.Documents, d.ID)
+			addSet(d.Set)
+		} else {
+			out.AllDocuments = false
+		}
+	}
+	for _, d := range h.Decisions {
+		if d.Recorded && g.Covers(Inputs{Sets: d.Sets}) {
+			for _, s := range d.Sets {
+				if !slices.Contains(out.DecisionSets, s) {
+					out.DecisionSets = append(out.DecisionSets, s)
+				}
+			}
+			continue
+		}
+		prop := PropRef{Type: d.Type, Prop: d.Prop}
+		if !slices.Contains(out.Withheld, prop) {
+			out.Withheld = append(out.Withheld, prop)
+		}
+	}
+	return out
+}
+```
+
+<!-- implement: access-Part-Holds -->
+
+```go
+func (p Part) Holds(before Part) bool {
+	subset := func(have, had []string) bool {
+		return !slices.ContainsFunc(had, func(x string) bool { return !slices.Contains(have, x) })
+	}
+	documents := p.AllDocuments || !before.AllDocuments && subset(p.Documents, before.Documents)
+	tables := !slices.ContainsFunc(before.Tables, func(t TableRef) bool { return !slices.Contains(p.Tables, t) })
+	withheld := !slices.ContainsFunc(p.Withheld, func(w PropRef) bool { return !slices.Contains(before.Withheld, w) })
+	return documents && tables && withheld && subset(p.Files, before.Files) && (p.Enrichment || !before.Enrichment)
+}
+```
+
+**逐行看 `Grants.Part` 与 `Part.Holds`：**
+- **`h.Decisions` 循环（第 339–352 行）**：检查每一条属性冲突决策的来源文档集 `d.Sets`——只要没有记录来源或授权没覆盖全部来源文档集，就把 `(d.Type, d.Prop)` 塞进 `out.Withheld`！Ontology Agent 收到 `Visibility.Withheld` 后会在图谱读取时把该属性完全遮蔽！
+- **`p.Holds(before)`**：用于第 10 章 `AskWorker` 的**运行期撤权复验**——注意 `withheld` 的子集方向刚好和 `tables`/`documents` 相反：**如果现在需要扣留的属性比提问开始时多出了任何一项（权限变窄了），`Holds` 立刻返回 `false`**，提问结果当场作废！
+
+## 8.6 本章验收
+
+```bash
+cd "$LEARN/backend"
+go build ./...
+go test ./automation/... ./access/... ./store/model -run 'TestFoundryHeal'
+go test ./workers/foundry-heal-worker/... ./workers/foundry-graph-worker -run 'TestDecision'
+python3 "$UPSTREAM/guide/tools/steps.py" check 08 "$LEARN"
+```
+
+所有治理单测绿灯且 `steps.py check 08 "$LEARN"` 通过！
+
+**新的症状出现了**：治理闭环已经跑起来了，现在业务同学要打开浏览器探索图谱——实时算 Datalog 规则和证明树怎么防止单个工作区把读服务打满？审核列表和引文证据是怎么直接从 HelixDB 查出来的？前端图探索、Records 表格和文档高亮又该怎么直接复用对接这些后端接口？第 9 章，我们打通**图探索后端与前端复用接入**！

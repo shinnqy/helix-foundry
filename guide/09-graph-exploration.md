@@ -1,192 +1,417 @@
-# 第 9 章：图探索、有界表格与文档溯源高亮
+# 第 9 章：图探索后端、实时规则读取与前端复用接入
 
-**上一章留下的问题**：图谱数据与来源证据已经静静躺在 HelixDB 里，但面向业务人员和工程师的探索体验面临四个非常棘手的工程难题：
-1. **怎么实时跑 Datalog 规则并解释“为什么成立”？**（比如点开 `Subscription(SUB-042)`，不仅要看到它命中了 `renewal_due` 标记，还要能展开完整的逻辑证明树 `Explain` 和原始行/文档证据 `Evidence`！）
-2. **超级节点（Supernode）炸弹**：如果一个 `Plan("Enterprise")` 连着 67,000 条 `Subscription` 边，用户在图画布上双击展开它，直接 `MATCH (n)-[e]-(m)` 会瞬间拉回几十 MB 数据把图库和浏览器一起卡死！
-3. **内部账本污染界面**：图里混着 `FoundryEvidence`、`FoundryReview` 等 11 种系统节点、7 种 `FOUNDRY_*` 边，每个业务节点上还有 `foundry_load`、`account_name__nn`、`entity_key`——怎么干净隐藏它们，并给每个节点算出人类可读的标题？
-4. **文档原文高亮错位**：Rust 引擎返回的引文区间 `(start, end)` 是 **UTF-8 字节偏移**，而浏览器 JavaScript 字符串用的是 **UTF-16 码元下标**！只要文档里出现中文、破折号 `—` 或 Emoji，直接 `text.slice(start, end)` 就会全篇错位；而且 Markdown 渲染成 HTML AST 后，一条跨越加粗 `**bold**` 的引文如果硬插 `<mark>` 标签会直接破坏 DOM 结构！
+**上一章留下的问题**：数据治理闭环已经建好，现在要为前端的图探索器（Explorer）、有界表格（Records）、审核队列（Reviews）和文档阅读器（Documents）提供安全、快速、高并发可控的**后端读图能力**：
+1. 浏览器一次打开仪表盘或实体详情页会发 `POST .../loads/{loadId}:read`（最多 20 条 `ReadItem`，覆盖 `entity`/`pattern`/`explain`/`violations`/`evidence`/`query`/`view` 7 种实时 Datalog 读取），后端怎么防止某个工作区并发读爆 Sidecar，且把响应大小和契约格式死死守住？
+2. 审核列表和审核打标需要直接从 HelixDB 查 `FoundryReview`、`FOUNDRY_CONCERNS`、`FoundryEvidence` 和 `FOUNDRY_FROM_SECTION`——Go 后端怎么在一条 `/v2/query` 复合查询里把多跳关联一次性捞齐、做好游标翻页和 Load 切换保护，并且绝不信任前端传来的置信度？
+3. 本指南聚焦后端，**前端（`src/web/areas/{explore,records,documents}`）将在第 12 章直接复制复用**——它究竟怎么对接这些后端接口，又在浏览器侧做了哪些配合（超级节点保护、UTF-8 偏移映射、`rehypeMarks` 高亮）？
 
-**本章要回答**：Helix Foundry 是如何通过 **`foundry-read` 7 类实时规则读取**、**超级节点保护与 Hub 种子采样**、**有界表格 Records** 以及 **UTF-8→UTF-16 偏移映射 + `rehypeMarks` AST 安全高亮** 优雅解决这四个难题的？
+**本章的做法**：亲手实现图探索与溯源背后的 **4 个核心后端读取函数**，并给出前端复用的接口契约与协同原理图。
 
 ```text
-先看哪一层要改：
-services/foundry-read/     新建    封装 Agent.Read（单工作区最多 4 并发、单响应 <=3 MiB、统一预算）
-web/shared/foundry-read.ts 新建    7 类 Read 契约类型与零信任防御性解析（含证明树防环校验！）
-web/explore/               新建    naming.ts（可读名与 Stamp 过滤）、seeding.ts（Hub 采样）、queries.ts（超级节点探针与三层搜索）
-web/records/               新建    有界分页表格（最大偏移 10,000、计数封顶 1,000+、折叠列检索）
-web/documents/             新建    UTF-8 字节偏移对齐、MDX 原文还原、PDF 页码定位、rehypeMarks AST 高亮
+先看哪一层要改（第 9 章 4 个手写单元）：
+backend/services/foundry-read/read.go  → (*reader).Read            7 类实时 Datalog 规则读取、预算封装、ReadProxy 注册与契约核验
+                                       → (*workspaceLimit).acquire 单工作区并发读闸门（sync.Once 防重复释放）
+backend/api/reviews.go                 → (*Service).ListFoundryReviews   一条 /v2/query 复合查询分页拉取审核项与 FOUNDRY_CONCERNS 实体
+backend/api/review_labels.go           → (*Service).foundryFactQuote     服务端权威核验 FoundryEvidence + FOUNDRY_FROM_SECTION 引文置信度
 ```
 
 ## 本章任务卡
 
 | | |
-|---|---|
-| **要解决什么** | 提供安全、快速、有界、可解释的图探索、表格浏览与文档原文高亮溯源体验 |
-| **要实现什么** | `foundry-read` 服务端限流与 7 类 Read、`parseExplainResult` 证明树防环、超级节点度探针与 Hub 两跳采样、`readable`/`isFoundryStamp`、`Records` 有界查询、`utf16At` + `rehypeMarks` |
-| **要调用什么** | `POST .../loads/{loadId}:read`、HelixDB `count(limit(out(node), 1001))`、`text_search_nodes`、`range(offset, offset+51)`、`TextEncoder`、Rehype HAST 树遍历 |
-| **为什么这样做** | 一切图读操作必须“有界（Bounded）”且“防超级节点”；所有引擎输出按不可信数据严格校验；文档高亮在 HTML AST 的文本叶子节点级切分，兼顾格式完整与精确溯源 |
+| --- | --- |
+| **要解决什么** | 提供并发受控的实时 Datalog 规则读取与证明树服务，以及安全、分页有界的 HelixDB 审核/证据直读接口，支撑前端图探索与文档高亮 |
+| **要实现什么** | `foundryread-Read`、`foundryread-acquire`、`api-ListFoundryReviews`、`api-foundryFactQuote`（4 个生产函数） |
+| **要调用什么** | `graphproxy.BindRead` + `ReadProxy.Register`、`ontologyagent.CheckReadResult`、HelixDB `range`/`out_e`/`out`/`dedup`/`value_map` |
+| **为什么这样做** | 把“复杂规则计算”统一收敛到有并发和预算护栏的 `foundry-read`，把“高频简单元数据读”收敛到一次往返的 HelixDB 复合查询，前端直接复用无需重造轮子 |
 
-## 9.1 实时规则推理与证明服务（`services/foundry-read/` + `foundry-read.ts`）
+## 9.1 准备本章工作区
 
-浏览器或 MCP 客户端发 `POST /v1/.../loads/{loadId}:read`，传入最多 `MAX_READS = 20` 条读取项（`ReadItem`）。后端 `foundry-read` 服务（`backend/services/foundry-read/read.go`）做四件事：
-1. **并发闸门**：每个工作区在同一副本上最多同时跑 `MaxReadsPerWorkspace = 4` 个读请求，防止大查询把 Sidecar 占满。
-2. **填补上下文与默认预算**：自动填入 `database`、`load`、`ontology_toml`、`ontology_version`、`as_of`（当天日期）、受限成员的 `visibility`，以及硬预算 `DefaultReadBudget`（`Rounds: 64`, `Facts: 200,000`, `PerList: 10,000`, `Instances: 2,000,000`, `ScanEntities: 20,000`, `WallMS: 5000`）。
-3. **走 `ReadProxy` 调 `Agent.Read`**，返回体积硬顶 `3 MiB`，并运行 `CheckReadResult` 契约校验。
+```bash
+python3 "$UPSTREAM/guide/tools/steps.py" support 09 "$LEARN"
+python3 "$UPSTREAM/guide/tools/steps.py" files 09 | grep "^edit"
+```
 
-**7 种 `ReadItem` 一网打尽所有业务读需求（`src/shared/foundry-read.ts`）：**
+## 9.2 实时规则与证明读取服务：`foundry-read`（`services/foundry-read/read.go`）
 
-| Read 类型 | 用途 | 典型场景 |
-|---|---|---|
-| `{ entity: { type, id } }` | 查某个实体的全部派生事实、一元标记（`Flag`，如 `renewal_due`）与实时违规 | 点开侧边栏实体详情页 |
-| `{ pattern: { pred, args } }` | 按谓词模式查事实（如 `derived:renewal_due` 全部命中者） | 列出所有“即将续约”的订阅 |
-| `{ explain: { pred, args } }` | 返回某条派生事实的完整 **Datalog 证明树（DAG）** | 点击 `renewal_due` 旁的“为什么？” |
-| `{ violations: { constraint?, entity?, after?, limit? } }` | 游标分页查存储好的约束违规记录 | 数据质量面板 |
-| `{ evidence: { fact \| entity+prop, limit? } }` | 查某条关系或属性的全部来源证据（数据库表行 `row` 或文档引文 `quote`） | 点击边或属性看“谁说的？” |
-| `{ query: OntologyQuery }` | 执行强类型多跳路径查询（支持过滤、`rows`/`count`/`group_count`/`aggregate`/`grouped_aggregate` 与 `days_between`/`diff`/`ratio` 表达式） | Dashboard 看板组件、业务分析 |
-| `{ view: {} }` | 返回当前读者权限裁剪后的 `ontology_toml` 与 `mappings_toml` | 受限成员前端渲染自身可见 Schema |
+`foundry-read` 支撑整个平台的 7 种语义读：`entity`（派生事实与标记）、`pattern`（规则谓词匹配）、`explain`（Datalog 证明树）、`violations`（约束违规分页）、`evidence`（行或文档引文证据）、`query`（强类型多跳路径查询与聚合）、`view`（受限成员权限裁剪后的本体）。
 
-### 防御性解析：为什么证明树解析器还要查环（`parseExplainResult`）？
+在 `backend/services/foundry-read/read.go` 中实现 `(*reader).Read` 与并发限流器 `(*workspaceLimit).acquire`：
 
-前端 `src/shared/foundry-read.ts` 有一条核心原则：**“Nothing in a result is trusted”**。例如解析 `explain` 返回的证明步骤数组 `steps[]` 时，每一步引用前提下标 `premises: number[]`——前端解析器不仅校验每个下标在 `[0, steps.length)` 内，还专门跑一遍 DFS 检查**证明 DAG 中绝不存在环**，一旦发现环直接丢弃，防止递归渲染证明树时把浏览器栈爆掉！
+<!-- implement: foundryread-Read -->
 
----
-
-## 9.2 图探索器核心算法：命名过滤、Hub 采样与超级节点保护
-
-直接看本项目 `src/web/areas/explore/` 最精彩的三块前端图算法：
-
-### 1. 隐藏内部账本 & 可读名称优先级（`foundry-labels.ts` & `explore/naming.ts`）
-
-- **系统标签隔离**：任何以 `"Foundry"` 开头的点标签（11 种：`FoundryDocument`/`FoundrySection`/`FoundryMention`/`FoundryEvidence`/`FoundryChunk`/`FoundryReview`/`FoundrySwept`/`FoundryViolation`/`FoundryTx`/`FoundryVersion`/`FoundryLoad`）和以 `"FOUNDRY_"` 开头的边标签（7 种），在普通业务探索模式里通过 `excludeEdgePrefix: "FOUNDRY_"` 一律屏蔽。
-- **内部属性过滤 (`isFoundryStamp` & `isInternal`)**：所有节点上的 `foundry_load`，业务节点上的所有 `foundry_*`、`entity_key`、`norm_name`、`fact_key`、`ontology_version`、`<prop>__nn`、`<prop>__id` 都不在属性面板显示，也不参与普通全文模糊搜索。
-- **可读名计算 (`readable`)**：严格按 4 级优先级计算节点标题：
-  1. 该类型在 `ontology.toml` 中声明的 `names` 属性列表中第一个非空值（如 `Account.account_name` → `"Northwind Traders"`）；
-  2. 否则把 `key` 属性值用 `" · "` 拼起来（如 `MonthlyUsage` → `"ACC-007 · 2026-10-01"`）；
-  3. 否则取节点存储的 `name` 属性；
-  4. 兜底返回 `#<dbId>`。
-
-### 2. 超级节点保护：为什么用 `count(limit(out(node), 1001))` 而不是 `count(in_e(node))`？
-
-这是本项目实测 HelixDB 后沉淀出的黄金性能规则（见 `src/web/areas/explore/explorer/lib/queries.ts`）：
-
-- 在 HelixDB 上，对一个拥有 **67,000 条边**的超级节点执行 `in_e(node)` 需要逐条读取边记录，耗时约 **1 秒**；
-- 而执行 **`count(limit(out(node), 1001))`** 和 **`count(limit(in(node), 1001))`** 只解码邻接表并在第 1001 个邻居处**立即提前终止**，耗时仅约 **20 毫秒**（快 50 倍）！
-
-因此探索器定下铁律：
-- 批量探针（`probeBatch = 20`）发现某节点度数超过 `degreeThreshold = 1000`，立刻给它打上“超级节点”标记——**绝不自动连线、绝不自动展开**，除非用户显式确认；如果任何一次探针耗时超过 `PROBE_SLOW_MS = 1500ms`，立刻停止后台自动探测，保护图库。
-- 单节点展开（`buildNeighborhoodRequest`）每方向硬限 `neighborLimit = 50`（多查 1 条做“还有更多”哨兵），用 `$id > $after` 做游标翻页！
-
-### 3. 本体驱动的 Hub 种子初始化（`seeding.ts`）与三层搜索
-
-刚打开一张有 5 万个节点的图时，画布上该先画什么？全量拉取必死，纯随机采样画出来全是互不相连的孤点！
-
-`seeding.ts` 的做法非常聪明：
-1. 看当前本体 `ontology.toml`，挑出**关联边数最多的前 `hubTypes = 3` 个核心业务类型**（在 Acme Corp 里正好是 `Account`、`Subscription`、`Ticket`）；
-2. 每类只取 `candidates = 48` 个节点，先跑轻量的度探针，避开超级节点，选出 `seeds = 20` 个连通性好的非超大节点；
-3. 向外做有界两跳扩张：第 1 圈每个节点最多扩 `perNode = 8` 个邻居，第 2 圈最多 `outerPerNode = 3`，总预算封顶 `budget = 320` 个节点；
-4. 最后补齐这 320 个可见节点之间的边（上限 `connectEdgeBudget = 5000`）——一打开图谱，呈现出来的就是一张结构饱满、关系清晰、加载时间不到 1 秒的业务核心网络！
-
-而图搜索（`buildSearchRequest`）故意拆成**两个独立请求**：
-- **快通道**：按 ID 精准点查 + BM25 全文索引 `text_search_nodes`（因为 BM25 跨 Load，所以按 `overFetch` 放大取回再按 `foundry_load` 过滤）；
-- **慢通道**：单独发一条 `explorer_search_contains` 模糊匹配，这样慢扫描绝对不会拖垮或连带失败快通道的即时结果！
-
----
-
-## 9.3 有界表格视图：`Records`（`src/web/areas/records/`）
-
-图画布适合看关系拓扑，但业务同学做对账时经常想看“给我把所有 `Invoice` 按表格列出来，筛选 `status = overdue`”。
-
-`Records` 视图本质上是把 HelixDB 节点映射成高性能分页表格，所有边界全部锁死（`RECORDS_LIMITS`）：
-- **类型计数零扫描**：左边栏每种实体类型的数量完全来自 HelixDB 位图索引计数（批量提交 `typeCountsRequests`）。
-- **单页有界查询**：`range(offset, offset + 51)`（每页 50 行，多取 1 行判断是否有下一页），`maxOffset = 10_000`（最多翻 200 页）；筛选与搜索计数硬顶 `countCap = 1000`（超过直接展示 `"1,000+"`）。
-- **排序与搜索走 `<prop>__nn` 折叠索引**：对姓名/公司名列排序和模糊搜索时自动命中归一化后的 `<prop>__nn` 列，做到大小写与重音符号不敏感！
-
----
-
-## 9.4 文档溯源与 AST 安全高亮（`src/web/areas/documents/`）
-
-最后看一个极其细腻的前端算法：**点击问答引用 `[c1]` 或图谱里的 `FoundryEvidence`，跳到文档阅读器并把原文里精确对应的那句话高亮出来。**
-
-### 步骤 1：UTF-8 字节偏移 → JavaScript UTF-16 码元下标（`documents/model.ts`）
-
-Rust 引擎存进 HelixDB 的 `(start, end)` 是 `str` 的 **UTF-8 字节下标**。但在 JavaScript 里，一个汉字占 3 个 UTF-8 字节、却只占 1 个 UTF-16 码元；一个 Emoji（如 `🚀`）占 4 个 UTF-8 字节、占 2 个 UTF-16 码元（代理对）！
-
-所以必须建立一张线性映射表 `utf16At(text)`：
-
-文件：`web/documents/offsets.ts`
-
-<!-- file: web/documents/offsets.ts -->
-
-```ts
-// utf16At 返回一个数组 map：map[utf8ByteOffset] = 对应的 JS 字符串 UTF-16 下标。
-export function utf16At(text: string): Int32Array {
-  const enc = new TextEncoder();
-  const totalBytes = enc.encode(text).length;
-  const map = new Int32Array(totalBytes + 1);
-  let bytePos = 0;
-  let u16Pos = 0;
-
-  // for..of 按 Unicode 码点遍历（自动把 Emoji 代理对视为一个完整码点！）
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    // 根据 UTF-8 编码规则算出该码点占几字节：
-    const bytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    const u16Len = cp > 0xffff ? 2 : 1;
-    for (let b = 0; b < bytes; b++) {
-      map[bytePos + b] = u16Pos;
-    }
-    bytePos += bytes;
-    u16Pos += u16Len;
-  }
-  map[totalBytes] = u16Pos;
-  return map;
-}
-
-// spanOf 把引擎给的 UTF-8 字节区间 [start, end) 转为安全可用的 JS 切片区间。
-// 并核对切片结果是否等于 quote，若偶发漂移则回退到 indexOf(quote)！
-export function spanOf(text: string, map: Int32Array, start: number, end: number, quote?: string): [number, number] | null {
-  if (start >= 0 && end <= map.length - 1 && start < end) {
-    const from = map[start];
-    const to = map[end];
-    if (!quote || text.slice(from, to) === quote) {
-      return [from, to];
-    }
-  }
-  if (quote) {
-    const idx = text.indexOf(quote);
-    if (idx >= 0) return [idx, idx + quote.length];
-  }
-  return null;
+```go
+func (r *reader) Read(ctx context.Context, req *foundryreadv1.ReadRequest) (*foundryreadv1.ReadResponse, error) {
+	if req.GetWorkspaceId() == "" || req.GetOntologyId() == "" || req.GetLoadId() == "" || req.GetOntologyVersion() == "" || req.GetOntologyToml() == "" {
+		return nil, status.Error(codes.InvalidArgument, "workspace_id, ontology_id, load_id, ontology_version and ontology_toml are required")
+	}
+	reads, err := ontologyagent.ParseReads(req.GetReadsJson())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	release, ok := r.limit.acquire(req.GetWorkspaceId())
+	if !ok {
+		return nil, status.Errorf(codes.ResourceExhausted, "the workspace already runs %d graph reads; try again when one ends", r.limit.max)
+	}
+	defer release()
+	infoCtx, cancelInfo := context.WithTimeout(ctx, agentReadyWait)
+	info, err := r.agent.Info(infoCtx)
+	cancelInfo()
+	if err != nil {
+		log.From(ctx).Warn("foundry-read: the ontology agent is unavailable", "err", err)
+		return nil, status.Error(codes.Unavailable, "the graph reader is unavailable; try again")
+	}
+	if info.GetContractVersion() != ontologyagent.ContractVersion {
+		return nil, status.Errorf(codes.FailedPrecondition, "the graph reader speaks contract %s, not %s", info.GetContractVersion(), ontologyagent.ContractVersion)
+	}
+	binding, err := graphproxy.BindRead(ctx, r.db, r.dbs, req.GetWorkspaceId(), req.GetOntologyId())
+	if err != nil {
+		return nil, err // gRPC statuses: NotFound, FailedPrecondition, Unavailable
+	}
+	budget := ontologyagent.DefaultReadBudget
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(budget.WallMS)*time.Millisecond+readTail)
+	defer cancel() // ends the token and any of the call's reads still in flight
+	// The call ends well within graphproxy.RecheckEvery, so its binding is not checked again.
+	token, err := r.proxy.Register(callCtx, binding, nil)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "register read: %v", err)
+	}
+	var visibility *ontologyagent.Visibility
+	if raw := req.GetVisibilityJson(); raw != "" {
+		visibility = &ontologyagent.Visibility{}
+		if err := json.Unmarshal([]byte(raw), visibility); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "visibility_json: %v", err)
+		}
+	}
+	body, err := json.Marshal(ontologyagent.ReadRequest{
+		RequestID: id.New(), Database: binding.TenantID, Load: req.GetLoadId(), OntologyTOML: req.GetOntologyToml(),
+		OntologyVersion: req.GetOntologyVersion(),
+		Helix: ontologyagent.HelixTarget{
+			URL: r.proxy.URL(), Token: token, MaxRequestBytes: graphproxy.MaxRequestBytes, TimeoutSecs: helixTimeoutSecs,
+		},
+		AsOf: r.now().UTC().Format(time.DateOnly), Budget: budget, Reads: reads,
+		Visibility: visibility, MappingsTOML: req.GetMappingsToml(),
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "encode read: %v", err)
+	}
+	result, err := r.agent.Read(callCtx, body)
+	if err != nil {
+		return nil, agentError(ctx, err)
+	}
+	if len(result) > MaxResultBytes {
+		return nil, status.Errorf(codes.ResourceExhausted, "the reads' result is %d KiB, past the %d MiB a read returns; ask for fewer reads at once",
+			len(result)>>10, MaxResultBytes>>20)
+	}
+	if err := ontologyagent.CheckReadResult(result, reads); err != nil {
+		log.From(ctx).Error("foundry-read: unreadable result from the ontology agent", "err", err)
+		return nil, status.Error(codes.Internal, "the graph reader returned a result Helix can't read")
+	}
+	return &foundryreadv1.ReadResponse{ResultJson: string(result)}, nil
 }
 ```
 
-### 步骤 2：重叠加权区间切分 + `rehypeMarks` AST 安全包裹（`documents/marks.ts`）
+<!-- implement: foundryread-acquire -->
 
-同一份会议纪要的同一句话里，可能**同时叠加着 3 个高亮**：
-- 整句 `[60, 120)` 是一条 `promised_to` 关系的证据引文；
-- 里面的 `[78, 87)` 是实体提及 `Northwind`；
-- URL 锚点 `#s0-60-120` 正在聚焦它！
+```go
+func (l *workspaceLimit) acquire(workspaceID string) (release func(), ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running[workspaceID] >= l.max {
+		return nil, false
+	}
+	l.running[workspaceID]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.running[workspaceID]--; l.running[workspaceID] == 0 {
+				delete(l.running, workspaceID)
+			}
+		})
+	}, true
+}
+```
 
-本项目分两步处理得滴水不漏：
-1. **`segments()` 扫描线切分**：把所有重叠区间按端点切成互不重叠的 `MarkRun` 切片，每个切片携带它所覆盖的全部标签集合。
-2. **`rehypeMarks` 插件在 HAST（HTML 抽象语法树）上做文本节点级包裹**：
-   - 利用 Markdown 解析器给每个 HAST 文本节点保留的源码偏移 `node.position`，用二分查找 `runAt` 定位落在该文本节点内的 `MarkRun`；
-   - **只在纯文本叶子节点内部**把文字拆成 `[普通文本, <mark>高亮文本</mark>, 普通文本]`！
-   - 哪怕一条引文横跨了 `**Northwind** 承诺了 \`$5000\`` 里的 `<strong>` 和 `<code>` 标签，`<mark>` 会乖乖分别包在 `<strong>` 里面的文本和 `<code>` 里面的文本上，**绝不会产出 `<strong><mark>foo</strong></mark>` 这种非法 HTML**；而且如果父节点在 `<a>` 链接内，会打上 `dataInLink` 避免套嵌交互冲突！
-3. **MDX 原文还原与 PDF 页码**：
-   - 第 4 章用 `BlankMDX` 把代码抹成了等长空格；渲染时 `originalSections()` 用原始 MDX 文件对应字节把空格填回原文，**因为长度完全相等，所有高亮偏移 1 字节都不偏！**
-   - PDF 文本里的 `\f` 换页符位置由 `sectionPages()` 扫一遍建表，鼠标移到任何引文上立刻就能显示“第 4 页”。
+**逐行看 `foundry-read`：**
+- **`AsOf: r.now().UTC().Format(time.DateOnly)`**：所有 Datalog 规则里的 `today` 都由控制面按当天 UTC 日期注入，绝不落盘物化！
+- **`defer cancel()` 绑定 `r.proxy.Register(callCtx, binding, nil)`**：读完一返回，`callCtx` 立刻取消，`ReadProxy` 里的一次性令牌同步注销，且因为单次读的墙钟预算只有 `5000ms + readTail`（远小于 `RecheckEvery = 30s`），传 `nil` 省掉多余绑定重检。
+- **`ontologyagent.CheckReadResult(result, reads)`**：返回前端前后端亲自做一次契约结构检验，并卡死 `MaxResultBytes = 3 MiB`。
+- **`workspaceLimit.acquire` 用 `sync.Once` + 归零即 `delete`**：防重复 `release()` 把计数减成负数，同时避免大量工作区把 map 撑大泄漏内存。
 
-### 走一遍：一段含中文和加粗的引文高亮
+## 9.3 单次往返复合读图：`ListFoundryReviews` 与 `foundryFactQuote`
 
-原文（UTF-8）：`**Northwind** 承诺提供 **5000美元** 服务抵扣。`
-- 引擎返回证据区间 UTF-8 字节 `[0, 48)`。
-- `utf16At` 算出 10 个汉字（30 字节）对应 10 个 UTF-16 码元，准确映射到 JS 切片 `[0, 28)`。
-- `rehypeMarks` 遍历 HAST，分别把 `<strong>` 里的 `"Northwind"`、中间文本 `" 承诺提供 "`、`<strong>` 里的 `"5000美元"` 和末尾 `" 服务抵扣。"` 包上 `<mark data-kind="evidence">`，Markdown 加粗排版纹丝不动，点击高亮立刻弹出侧边栏展示 `Commitment —[promised_to]→ Account`！
+看两处最经典的 Go 侧直读 HelixDB 实现——它们展示了如何在**一次 `/v2/query` HTTP 请求**里，利用变量引用（`{"var": "review_nodes"}`）同时捞出主节点、出边（`out_e`）和去重目标节点（`dedup(out)`），零 N+1 查询！
 
-### 检查点
+在 `backend/api/reviews.go` 实现 `ListFoundryReviews`：
 
-1. 给 `utf16At` + `spanOf` 写单测：输入同时包含 ASCII、中文、`—` 和 `🚀` 的字符串，验证任意 UTF-8 字节切片都能 100% 还原原句。
-2. 对着含 2000 个子节点的模拟 `Plan` 节点执行 `count(limit(out(node), 1001))`，验证返回 `1001` 并正确触发前端超级节点保护，不再自动展开全部 2000 条边。
+<!-- implement: api-ListFoundryReviews -->
 
-**新的症状出现了**：现在人类已经在 Web 界面里把图谱看得清清楚楚了。但企业落地知识图谱，最终还要让**业务系统、外部 AI Agent（如 Claude Code / Cursor / 自研客服 Bot）和团队 BI 看板**能自动化地、可靠地召回图谱里的知识——而且绝不能出现幻觉胡说、绝不能因为外部 Agent 读了恶意文档就偷偷删库、绝不能在公开看板里泄露内部 ID 和过滤条件！第 10 章，我们彻底打通**业务层召回与外部集成**！
+```go
+func (s *Service) ListFoundryReviews(ctx context.Context, req *foundryv1.ListFoundryReviewsRequest) (*foundryv1.ListFoundryReviewsResponse, error) {
+	o, err := s.liveFoundryOntology(ctx, req.GetWorkspaceId(), req.GetOntologyId())
+	if err != nil {
+		return nil, err
+	}
+	keys := req.GetReviewKeys()
+	// A page token is the load its list read and where the next page
+	// starts: <load id>:<offset>.
+	tokenLoad, offset := "", 0
+	switch token := req.GetPageToken(); {
+	case len(keys) > maxReviewKeys:
+		return nil, status.Errorf(codes.InvalidArgument, "review_keys names at most %d reviews", maxReviewKeys)
+	case len(keys) > 0 && token != "":
+		return nil, status.Error(codes.InvalidArgument, "review_keys and page_token can't be used together")
+	case token != "":
+		var at string
+		tokenLoad, at, _ = strings.Cut(token, ":")
+		offset, err = strconv.Atoi(at)
+		if err != nil || tokenLoad == "" || offset <= 0 || offset > maxReviewOffset || strconv.Itoa(offset) != at {
+			return nil, status.Error(codes.InvalidArgument, "page_token is not one this list returned")
+		}
+	}
+	for _, key := range keys {
+		if key == "" || len(key) > maxReviewKeyBytes || strings.ContainsFunc(key, unicode.IsControl) {
+			return nil, status.Error(codes.InvalidArgument, "each review key is 1 to 256 bytes")
+		}
+	}
+	if o.CurrentLoadID == nil {
+		return nil, status.Error(codes.FailedPrecondition, "load the ontology before reading its reviews")
+	}
+	load, err := s.deps.DB.GetFoundryLoad(ctx, o.ID, *o.CurrentLoadID)
+	switch {
+	case errors.Is(err, foundrystore.ErrNotFound):
+		return nil, status.Error(codes.NotFound, "load not found")
+	case err != nil:
+		return nil, status.Errorf(codes.Internal, "get load: %v", err)
+	case !load.Status.Servable():
+		return nil, status.Error(codes.FailedPrecondition, "the load is not ready")
+	case tokenLoad != "" && tokenLoad != load.ID:
+		return nil, status.Error(codes.FailedPrecondition, "another load became current since the first page: list the reviews again")
+	case s.deps.Graph == nil:
+		return nil, status.Error(codes.Unavailable, "graph reads are not available here")
+	}
+	predicates := []any{eqConstant("foundry_load", load.ID), eqConstant("$label", "FoundryReview")}
+	if len(keys) > 0 {
+		either := make([]any, 0, len(keys))
+		for _, key := range keys {
+			either = append(either, eqConstant("review_key", key))
+		}
+		predicates = append(predicates, map[string]any{"or": map[string]any{"predicates": either}})
+	}
+	// One past the page says whether another follows.
+	end := offset + reviewPage + 1
+	if len(keys) > 0 {
+		end = len(keys)
+	}
+	reviews := map[string]any{"nodes": map[string]any{"reference": map[string]string{"var": "review_nodes"}}}
+	concerns := func(step string) map[string]any {
+		return map[string]any{step: map[string]any{"input": reviews, "label": "FOUNDRY_CONCERNS"}}
+	}
+	entries := []any{
+		map[string]any{"query": map[string]any{"name": "review_nodes", "root": map[string]any{"range": map[string]any{
+			"input": map[string]any{"nodes_where": map[string]any{"predicate": map[string]any{"and": map[string]any{"predicates": predicates}}}},
+			"start": map[string]int{"literal": offset}, "end": map[string]int{"literal": end},
+		}}}},
+		map[string]any{"query": map[string]any{"name": "items", "root": map[string]any{"value_map": map[string]any{"input": reviews,
+			"properties": append([]string{"$id"}, reviewProperties...)}}}},
+		// The entities each concerns: the edges say whose, the nodes who.
+		map[string]any{"query": map[string]any{"name": "review_concerns", "root": map[string]any{"edge_properties": map[string]any{"input": concerns("out_e")}}}},
+		map[string]any{"query": map[string]any{"name": "concerned", "root": map[string]any{"values": map[string]any{
+			"input":      map[string]any{"dedup": map[string]any{"input": concerns("out")}},
+			"properties": []string{"$id", "$label", "entity_key", "norm_name", "name"},
+		}}}},
+	}
+	body, err := json.Marshal(map[string]any{"request_type": "read", "query": map[string]any{"read": map[string]any{
+		"entries": entries, "returns": []string{"items", "review_concerns", "concerned"}}}})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "build the read: %v", err)
+	}
+	code, out, err := s.deps.Graph.ReadQuery(ctx, o.TenantID, body)
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, status.Error(codes.Unavailable, "the review graph could not be read; try again")
+	}
+	var response struct {
+		Items    []map[string]json.RawMessage `json:"items"`
+		Concerns []struct {
+			From int64 `json:"$from"`
+			To   int64 `json:"$to"`
+		} `json:"review_concerns"`
+		Concerned []struct {
+			ID        int64  `json:"$id"`
+			Label     string `json:"$label"`
+			EntityKey string `json:"entity_key"`
+			NormName  string `json:"norm_name"`
+			Name      string `json:"name"`
+		} `json:"concerned"`
+	}
+	if err := json.Unmarshal(out, &response); err != nil {
+		return nil, status.Error(codes.Internal, "read review graph response")
+	}
+	result := &foundryv1.ListFoundryReviewsResponse{LoadId: load.ID}
+	if len(keys) == 0 && len(response.Items) > reviewPage {
+		response.Items = response.Items[:reviewPage]
+		if next := offset + reviewPage; next <= maxReviewOffset {
+			result.NextPageToken = load.ID + ":" + strconv.Itoa(next)
+		}
+	}
+	// An entity is one of the ontology's, by the identity a review names it
+	// by: Foundry's own nodes, and one with neither, are left out.
+	entities := map[int64]*foundryv1.FoundryReviewEntity{}
+	for _, e := range response.Concerned {
+		if e.Label != "" && !strings.HasPrefix(e.Label, "Foundry") && (e.EntityKey != "") != (e.NormName != "") {
+			entities[e.ID] = &foundryv1.FoundryReviewEntity{Type: e.Label, EntityKey: e.EntityKey, NormName: e.NormName, Name: e.Name}
+		}
+	}
+	concerned := map[int64][]*foundryv1.FoundryReviewEntity{}
+	for _, edge := range response.Concerns {
+		if e, ok := entities[edge.To]; ok && !slices.Contains(concerned[edge.From], e) {
+			concerned[edge.From] = append(concerned[edge.From], e)
+		}
+	}
+	// Whether a conflict can be approved is its link's: read the load's
+	// schema once, only when one is listed.
+	var oneValued func(link string) bool
+	for _, item := range response.Items {
+		r := foundryReviewToProto(item)
+		var nodeID int64
+		if json.Unmarshal(item["$id"], &nodeID) == nil {
+			r.Entities = concerned[nodeID]
+		}
+		if r.GetReason() == "conflict" && r.GetSettle() == foundryv1.FoundryReviewSettle_FOUNDRY_REVIEW_SETTLE_RELEASE {
+			if oneValued == nil {
+				ontologyTOML, err := s.loadOntologyTOML(ctx, o.ID, load.VersionID)
+				if err != nil {
+					return nil, err
+				}
+				oneValued = func(link string) bool {
+					one, err := foundrymodel.FoundryOneValuedLink(ontologyTOML, link)
+					return err == nil && one
+				}
+			}
+			if !oneValued(r.GetLink()) {
+				r.Settle = foundryv1.FoundryReviewSettle_FOUNDRY_REVIEW_SETTLE_UNSPECIFIED
+			}
+		}
+		result.Reviews = append(result.Reviews, r)
+	}
+	return result, nil
+}
+```
+
+再在 `backend/api/review_labels.go` 实现 `foundryFactQuote`——它在审核员对“已入图随机抽样卡片”打标（第 11 章）时，由**服务端直接去 HelixDB 核对 `FoundryEvidence` + `FOUNDRY_FROM_SECTION` 的 `(ordinal, start, end)`**，权威读出真实的 `link` 和 `confidence`，彻底防止客户端伪造置信度污染准确率报表！
+
+<!-- implement: api-foundryFactQuote -->
+
+```go
+func (s *Service) foundryFactQuote(ctx context.Context, o *foundrymodel.FoundryOntology, load, doc, factKey string, span foundrymodel.FoundryClaimSpan) (string, *float64, error) {
+	eq := func(property, value string) any {
+		return map[string]any{"eq": map[string]any{"left": map[string]string{"property": property}, "right": map[string]any{"constant": map[string]string{"string": value}}}}
+	}
+	ref := map[string]any{"nodes": map[string]any{"reference": map[string]string{"var": "quotes"}}}
+	entries := []any{
+		map[string]any{"query": map[string]any{"name": "quotes", "root": map[string]any{"limit": map[string]any{
+			"input": map[string]any{"nodes_where": map[string]any{"predicate": map[string]any{"and": map[string]any{"predicates": []any{
+				eq("$label", "FoundryEvidence"), eq("foundry_load", load), eq("fact_key", factKey), eq("doc_id", doc)}}}}},
+			"count": map[string]int{"literal": 201}}}}},
+		map[string]any{"query": map[string]any{"name": "items", "root": map[string]any{"values": map[string]any{"input": ref,
+			"properties": []string{"$id", "start", "end", "link", "confidence"}}}}},
+		map[string]any{"query": map[string]any{"name": "in_section", "root": map[string]any{"edge_properties": map[string]any{
+			"input": map[string]any{"out_e": map[string]any{"input": ref, "label": "FOUNDRY_FROM_SECTION"}}}}}},
+		map[string]any{"query": map[string]any{"name": "sections", "root": map[string]any{"values": map[string]any{
+			"input": map[string]any{"out": map[string]any{"input": ref, "label": "FOUNDRY_FROM_SECTION"}}, "properties": []string{"$id", "ordinal"}}}}},
+	}
+	body, err := json.Marshal(map[string]any{"request_type": "read", "query": map[string]any{"read": map[string]any{
+		"entries": entries, "returns": []string{"items", "in_section", "sections"}}}})
+	if err != nil {
+		return "", nil, err
+	}
+	if s.deps.Graph == nil {
+		return "", nil, status.Error(codes.Unavailable, "graph reads are not available here")
+	}
+	code, out, err := s.deps.Graph.ReadQuery(ctx, o.TenantID, body)
+	if err != nil {
+		return "", nil, err
+	}
+	if code != 200 {
+		return "", nil, status.Error(codes.Unavailable, "the graph could not be read; try again")
+	}
+	var response struct {
+		Items []struct {
+			ID         int64    `json:"$id"`
+			Start      *uint32  `json:"start"`
+			End        *uint32  `json:"end"`
+			Link       string   `json:"link"`
+			Confidence *float64 `json:"confidence"`
+		} `json:"items"`
+		InSection []struct {
+			From int64 `json:"$from"`
+			To   int64 `json:"$to"`
+		} `json:"in_section"`
+		Sections []struct {
+			ID      int64   `json:"$id"`
+			Ordinal *uint32 `json:"ordinal"`
+		} `json:"sections"`
+	}
+	if err := json.Unmarshal(out, &response); err != nil {
+		return "", nil, status.Error(codes.Internal, "read graph response")
+	}
+	ordinal := map[int64]uint32{}
+	for _, sec := range response.Sections {
+		if sec.Ordinal != nil {
+			ordinal[sec.ID] = *sec.Ordinal
+		}
+	}
+	section := map[int64]int64{}
+	for _, e := range response.InSection {
+		section[e.From] = e.To
+	}
+	for _, q := range response.Items {
+		to, ok := section[q.ID]
+		if !ok || q.Start == nil || q.End == nil || *q.Start != span.Start || *q.End != span.End || q.Link == "" {
+			continue
+		}
+		if at, ok := ordinal[to]; !ok || at != span.Section {
+			continue
+		}
+		if c := q.Confidence; c != nil && (*c < 0 || *c > 1) {
+			return q.Link, nil, nil
+		}
+		return q.Link, q.Confidence, nil
+	}
+	return "", nil, status.Error(codes.NotFound, "the current load holds no such quote of the fact")
+}
+```
+
+**逐行看两处直读 HelixDB 的经典套路：**
+- **`tokenLoad != "" && tokenLoad != load.ID`**：翻页令牌格式是 `<loadID>:<offset>`；如果用户翻到第 3 页时后台刚好切到了新 Load，立刻报 `FailedPrecondition` 提示重新拉第一页，绝不把两个 Load 的数据拼在一起！
+- **`range(offset, offset + reviewPage + 1)` 哨兵多查 1 条**：不用单独 `COUNT(*)` 就能精确知道有没有下一页。
+- **懒加载 `oneValued`**：只有当前页真的出现 `reason == "conflict"` 才去 MySQL 读 `ontology.toml`，避免每页平白多一次数据库查询。
+
+## 9.4 前端如何直接复用对接这些后端能力（第 12 章自动复制）
+
+本指南不要求你手写前端 React/TypeScript 代码，第 12 章运行 `steps.py support 12 "$LEARN"` 会直接把完整 `src/` 复制过来即可开箱运行。作为后端工程师，只需清楚前端在四个区域如何与本章后端接口协同：
+
+1. **图探索器（`src/web/areas/explore/`）**：
+   - 节点显示名按 `naming.ts` 4 级优先级计算（`names` 首非空属性 → `key` 拼接 → `name` → `#id`），并用 `isFoundryStamp` 隐藏 `foundry_*`/`<prop>__nn`/`entity_key`。
+   - **超级节点保护**：用 `count(limit(out(node), 1001))` 探测邻接表（6.7 万边超级节点仅 ~20ms，而 `in_e` 需 ~1s），超 1000 度停止自动展开；初始化按本体边数最多的前 3 个 Hub 类型采样最多 320 节点。
+2. **有界表格 `Records`（`src/web/areas/records/`）**：位图计数 + `range(offset, offset+51)`（最大偏移 10,000）+ `<prop>__nn` 折叠检索。
+3. **文档溯源高亮（`src/web/areas/documents/`）**：用 `utf16At()` 把 Rust UTF-8 字节偏移转为 JS UTF-16 下标，还原第 4 章 `BlankMDX` 抹空的 MDX 代码，再通过 `rehypeMarks` 在 HAST 纯文本叶子节点级包裹 `<mark>`，绝不破坏 Markdown 加粗/链接排版。
+4. **审核队列与证明树（`src/shared/foundry-read.ts`、`src/web/areas/reviews/`）**：前端对 `explain` 证明树跑防环校验，并按每决策解锁事实数（ROI）排序 + 每 9 张插 1 张随机分层抽样卡（第 11 章）。
+
+## 9.5 本章验收
+
+```bash
+cd "$LEARN/backend"
+go build ./...
+go test ./services/foundry-read/...
+go test ./api -run 'TestListFoundryReviews|TestReviewLabel'
+python3 "$UPSTREAM/guide/tools/steps.py" check 09 "$LEARN"
+```
+
+所有单测通过且 `steps.py check 09 "$LEARN"` 匹配！
+
+**新的症状出现了**：现在内部探索和审核都打通了，但业务系统、外部 AI Agent（Claude Code / Cursor / 自研 Bot）和对外看板需要稳定召回图谱里的知识——怎么跑多步 `Ask` 并防运行期间权限被撤回？HTTP Ask 怎么做到 25 秒长轮询 `200`/`202` + 断网重传不重复扣费？本地端口怎么防 DNS Rebinding？对外公开看板怎么彻底脱敏内部 ID 和过滤条件？第 10 章，我们打通**业务层召回与外部集成**！

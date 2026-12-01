@@ -1,0 +1,472 @@
+revision = "9ffd68f0de6a686930e7ea85485f28dc1ad9cab8"
+source_roots = [
+    "LICENSE", "NOTICE", "compose.yaml",
+    "backend", "contract", "local", "examples",
+    "Dockerfile", ".dockerignore", ".env.example", ".node-version",
+    "package.json", "pnpm-lock.yaml", "next.config.ts",
+    "postcss.config.mjs", "tsconfig.json",
+    "public", "scripts", "src", "agent-host",
+]
+
+[steps."02"]
+source = [
+    "LICENSE", "NOTICE", "compose.yaml",
+    "backend/*", "contract/*", "local/*",
+]
+
+[steps."03"]
+requires = ["foundry-run", "foundry-openDB", "store-claimLease"]
+
+[steps."04"]
+requires = ["secretbox-Seal", "snapshot-Digest", "syncer-readMode"]
+
+[steps."05"]
+requires = ["filesource-budgetRead", "document-BlankMDX", "pdf-Text"]
+
+[steps."06"]
+requires = ["ontology-Validate", "model-FoundryNormName", "store-SetCurrentOntologyVersion"]
+
+[steps."07"]
+requires = ["ontologyagent-NewModelKey", "graphworker-fitsChangeFile", "graphworker-renewLease"]
+
+[steps."08"]
+requires = ["helixgateway-Query", "graphproxy-ServeHTTP", "graphproxy-ReadProxy-ServeHTTP", "ontologyagent-AskingQuery"]
+
+[steps."09"]
+requires = ["heal-Finding-Next", "automation-topological", "access-Grants-Part"]
+
+[steps."10"]
+requires = ["foundryread-Read", "api-ListFoundryReviews", "api-foundryFactQuote"]
+
+[steps."11"]
+requires = ["askworker-run", "integration-serveHTTP", "dashboard-Public"]
+
+[steps."12"]
+requires = ["assess-attempt", "api-insightTotals", "probe-probe", "revise-run"]
+source = [
+    "examples/*",
+    "Dockerfile", ".dockerignore", ".env.example", ".node-version",
+    "package.json", "pnpm-lock.yaml", "next.config.ts",
+    "postcss.config.mjs", "tsconfig.json",
+    "public/*", "scripts/*", "src/*", "agent-host/*",
+]
+
+[[edits]]
+name = "foundry-main"
+chapter = "02"
+file = "backend/cmd/foundry/main.go"
+lines = [27, 54]
+starter = "func main() {\n\t// Implement foundry-main in chapter 02.\n\tpanic(\"implement foundry-main in chapter 02\")\n}\n"
+
+[[edits]]
+name = "foundry-run"
+chapter = "02"
+file = "backend/cmd/foundry/run.go"
+lines = [102, 162]
+starter = "func run(parent context.Context, cfg *Config) error {\n\t// Implement foundry-run in chapter 02.\n\tpanic(\"implement foundry-run in chapter 02\")\n}\n"
+
+[[edits]]
+name = "foundry-openDB"
+chapter = "02"
+file = "backend/cmd/foundry/run.go"
+lines = [182, 215]
+starter = "func openDB(ctx context.Context, dsn string) (*sql.DB, error) {\n\t// Implement foundry-openDB in chapter 02.\n\tpanic(\"implement foundry-openDB in chapter 02\")\n}\n"
+
+[[edits]]
+name = "foundry-serve"
+chapter = "02"
+file = "backend/cmd/foundry/run.go"
+lines = [390, 430]
+starter = "func serve(ctx context.Context, logger *slog.Logger, probes *probes, healthLn net.Listener, parts []component) error {\n\t// Implement foundry-serve in chapter 02.\n\tpanic(\"implement foundry-serve in chapter 02\")\n}\n"
+
+[[edits]]
+name = "store-claimLease"
+chapter = "02"
+file = "backend/store/store.go"
+lines = [617, 655]
+starter = "func claimLease[T any](ctx context.Context, root *sql.DB, what, table, workerID string, lease time.Duration,\n\tpick func(*sql.Tx) (T, string, error), claimed func(tx *sql.Tx, row T, now, leaseUntil time.Time) error) (_ T, err error) {\n\t// Implement store-claimLease in chapter 02.\n\tpanic(\"implement store-claimLease in chapter 02\")\n}\n"
+
+[[edits]]
+name = "tasks-Tick"
+chapter = "02"
+file = "backend/server/tasks/worker.go"
+lines = [89, 101]
+starter = "func Tick(ctx context.Context, interval time.Duration, fn func(context.Context)) {\n\t// Implement tasks-Tick in chapter 02.\n\tpanic(\"implement tasks-Tick in chapter 02\")\n}\n"
+
+[[edits]]
+name = "secretbox-NewKeyring"
+chapter = "03"
+file = "backend/pkg/secretbox/secretbox.go"
+lines = [31, 54]
+starter = "func NewKeyring(current string, keys map[string][]byte) (*Keyring, error) {\n\t// Implement secretbox-NewKeyring in chapter 03.\n\tpanic(\"implement secretbox-NewKeyring in chapter 03\")\n}\n"
+
+[[edits]]
+name = "secretbox-Seal"
+chapter = "03"
+file = "backend/pkg/secretbox/secretbox.go"
+lines = [59, 66]
+starter = "func (k *Keyring) Seal(plaintext []byte, context string) (sealed []byte, keyID string, err error) {\n\t// Implement secretbox-Seal in chapter 03.\n\tpanic(\"implement secretbox-Seal in chapter 03\")\n}\n"
+
+[[edits]]
+name = "secretbox-Open"
+chapter = "03"
+file = "backend/pkg/secretbox/secretbox.go"
+lines = [69, 79]
+starter = "func (k *Keyring) Open(sealed []byte, keyID, context string) ([]byte, error) {\n\t// Implement secretbox-Open in chapter 03.\n\tpanic(\"implement secretbox-Open in chapter 03\")\n}\n"
+
+[[edits]]
+name = "guard-permits"
+chapter = "03"
+file = "backend/connector/guard.go"
+lines = [49, 68]
+starter = "func (g Guard) permits(addr netip.Addr) bool {\n\t// Implement guard-permits in chapter 03.\n\tpanic(\"implement guard-permits in chapter 03\")\n}\n"
+
+[[edits]]
+name = "guard-DialContext"
+chapter = "03"
+file = "backend/connector/guard.go"
+lines = [99, 118]
+starter = "func (g Guard) DialContext(ctx context.Context, network, address string) (net.Conn, error) {\n\t// Implement guard-DialContext in chapter 03.\n\tpanic(\"implement guard-DialContext in chapter 03\")\n}\n"
+
+[[edits]]
+name = "postgres-SourceSnapshot"
+chapter = "03"
+file = "backend/connector/postgres.go"
+lines = [276, 306]
+starter = "func (k *postgresKind) SourceSnapshot(ctx context.Context, src Source) (SourceSnapshot, error) {\n\t// Implement postgres-SourceSnapshot in chapter 03.\n\tpanic(\"implement postgres-SourceSnapshot in chapter 03\")\n}\n"
+
+[[edits]]
+name = "postgres-pgCopyRows"
+chapter = "03"
+file = "backend/connector/postgres.go"
+lines = [349, 368]
+starter = "func pgCopyRows(ctx context.Context, tx pgx.Tx, schema, table string, w RowWriter) error {\n\t// Implement postgres-pgCopyRows in chapter 03.\n\tpanic(\"implement postgres-pgCopyRows in chapter 03\")\n}\n"
+
+[[edits]]
+name = "snapshot-Digest"
+chapter = "03"
+file = "backend/snapshot/changes.go"
+lines = [129, 143]
+starter = "func Digest(pairs []Pair, keyed bool) []byte {\n\t// Implement snapshot-Digest in chapter 03.\n\tpanic(\"implement snapshot-Digest in chapter 03\")\n}\n"
+
+[[edits]]
+name = "snapshot-Compare"
+chapter = "03"
+file = "backend/snapshot/changes.go"
+lines = [299, 373]
+starter = "func Compare(prevPath string, w *Writer, windowed bool, batch *BatchWriter) (Counts, error) {\n\t// Implement snapshot-Compare in chapter 03.\n\tpanic(\"implement snapshot-Compare in chapter 03\")\n}\n"
+
+[[edits]]
+name = "syncer-readMode"
+chapter = "03"
+file = "backend/syncer/syncer.go"
+lines = [501, 526]
+starter = "func (s *Syncer) readMode(sync *model.ConnectorSync, c *model.Connector, plan *foundryplan.Plan, tables []connector.Table,\n\tprevious map[string]*model.ConnectorTable, followed map[string]bool, pushed bool) model.ConnectorSyncMode {\n\t// Implement syncer-readMode in chapter 03.\n\tpanic(\"implement syncer-readMode in chapter 03\")\n}\n"
+
+[[edits]]
+name = "filesource-budgetRead"
+chapter = "04"
+file = "backend/filesource/budget.go"
+lines = [45, 67]
+starter = "func (b *budgetReader) Read(p []byte) (int, error) {\n\t// Implement filesource-budgetRead in chapter 04.\n\tpanic(\"implement filesource-budgetRead in chapter 04\")\n}\n"
+
+[[edits]]
+name = "filesource-join"
+chapter = "04"
+file = "backend/filesource/schema.go"
+lines = [59, 75]
+starter = "func join(a, b Type) Type {\n\t// Implement filesource-join in chapter 04.\n\tpanic(\"implement filesource-join in chapter 04\")\n}\n"
+
+[[edits]]
+name = "document-BlankMDX"
+chapter = "04"
+file = "backend/document/mdx.go"
+lines = [30, 34]
+starter = "func BlankMDX(src []byte) []byte {\n\t// Implement document-BlankMDX in chapter 04.\n\tpanic(\"implement document-BlankMDX in chapter 04\")\n}\n"
+
+[[edits]]
+name = "document-mdxBlanker-run"
+chapter = "04"
+file = "backend/document/mdx.go"
+lines = [49, 66]
+starter = "func (b *mdxBlanker) run() {\n\t// Implement document-mdxBlanker-run in chapter 04.\n\tpanic(\"implement document-mdxBlanker-run in chapter 04\")\n}\n"
+
+[[edits]]
+name = "pdf-Text"
+chapter = "04"
+file = "backend/document/read/pdf.go"
+lines = [155, 240]
+starter = "func (p *PDFs) Text(ctx context.Context, data []byte) (text string, pages int, bad *model.FoundryFileUnreadable, err error) {\n\t// Implement pdf-Text in chapter 04.\n\tpanic(\"implement pdf-Text in chapter 04\")\n}\n"
+
+[[edits]]
+name = "ontology-Parse"
+chapter = "05"
+file = "backend/ontology/ontology.go"
+lines = [93, 104]
+starter = "func Parse(raw []byte) (Definition, error) {\n\t// Implement ontology-Parse in chapter 05.\n\tpanic(\"implement ontology-Parse in chapter 05\")\n}\n"
+
+[[edits]]
+name = "ontology-Validate"
+chapter = "05"
+file = "backend/ontology/ontology.go"
+lines = [108, 202]
+starter = "func Validate(d Definition, tables []Table) error {\n\t// Implement ontology-Validate in chapter 05.\n\tpanic(\"implement ontology-Validate in chapter 05\")\n}\n"
+
+[[edits]]
+name = "model-FoundryNormName"
+chapter = "05"
+file = "backend/store/model/foundry_review_decisions.go"
+lines = [539, 570]
+starter = "func FoundryNormName(name string) string {\n\t// Implement model-FoundryNormName in chapter 05.\n\tpanic(\"implement model-FoundryNormName in chapter 05\")\n}\n"
+
+[[edits]]
+name = "ontologyagent-TableSourceID"
+chapter = "05"
+file = "backend/ontologyagent/ask.go"
+lines = [154, 157]
+starter = "func TableSourceID(connectorID, table string) string {\n\t// Implement ontologyagent-TableSourceID in chapter 05.\n\tpanic(\"implement ontologyagent-TableSourceID in chapter 05\")\n}\n"
+
+[[edits]]
+name = "ontologyagent-ParseDocumentRoutes"
+chapter = "05"
+file = "backend/ontologyagent/routes.go"
+lines = [28, 62]
+starter = "func ParseDocumentRoutes(mappingsTOML string) (DocumentRoutes, error) {\n\t// Implement ontologyagent-ParseDocumentRoutes in chapter 05.\n\tpanic(\"implement ontologyagent-ParseDocumentRoutes in chapter 05\")\n}\n"
+
+[[edits]]
+name = "store-SetCurrentOntologyVersion"
+chapter = "05"
+file = "backend/store/ontology_versions.go"
+lines = [232, 248]
+starter = "func (s *mysqlDB) SetCurrentOntologyVersion(ctx context.Context, ontologyID, versionID string, expected *string) error {\n\t// Implement store-SetCurrentOntologyVersion in chapter 05.\n\tpanic(\"implement store-SetCurrentOntologyVersion in chapter 05\")\n}\n"
+
+[[edits]]
+name = "ontologyagent-NewModelKey"
+chapter = "06"
+file = "backend/ontologyagent/key.go"
+lines = [25, 30]
+starter = "func NewModelKey(key string) ModelKey {\n\t// Implement ontologyagent-NewModelKey in chapter 06.\n\tpanic(\"implement ontologyagent-NewModelKey in chapter 06\")\n}\n"
+
+[[edits]]
+name = "ontologyagent-LoadRefusal"
+chapter = "06"
+file = "backend/ontologyagent/generator.go"
+lines = [168, 188]
+starter = "func LoadRefusal(v *model.OntologyVersion) (string, error) {\n\t// Implement ontologyagent-LoadRefusal in chapter 06.\n\tpanic(\"implement ontologyagent-LoadRefusal in chapter 06\")\n}\n"
+
+[[edits]]
+name = "ontologyagent-Generator-Run"
+chapter = "06"
+file = "backend/ontologyagent/generator.go"
+lines = [229, 396]
+starter = "func (g *Generator) Run(ctx context.Context, gen *model.OntologyGeneration) (ontologygen.Result, error) {\n\t// Implement ontologyagent-Generator-Run in chapter 06.\n\tpanic(\"implement ontologyagent-Generator-Run in chapter 06\")\n}\n"
+
+[[edits]]
+name = "graphworker-fitsChangeFile"
+chapter = "06"
+file = "backend/workers/foundry-graph-worker/changes.go"
+lines = [47, 75]
+starter = "func fitsChangeFile(c tableChange, batches []*model.ConnectorChangeBatch, mapped *ontologyagent.MappedTable, changed map[string]bool) bool {\n\t// Implement graphworker-fitsChangeFile in chapter 06.\n\tpanic(\"implement graphworker-fitsChangeFile in chapter 06\")\n}\n"
+
+[[edits]]
+name = "graphworker-renewLease"
+chapter = "06"
+file = "backend/workers/foundry-graph-worker/task.go"
+lines = [357, 402]
+starter = "func (t *Task) renewLease(ctx context.Context, cancel context.CancelFunc, jobID string) (stop func()) {\n\t// Implement graphworker-renewLease in chapter 06.\n\tpanic(\"implement graphworker-renewLease in chapter 06\")\n}\n"
+
+[[edits]]
+name = "helixgateway-Query"
+chapter = "07"
+file = "backend/pkg/helixgateway/helixgateway.go"
+lines = [70, 109]
+starter = "func (c *Client) Query(ctx context.Context, endpoint, tenantID string, body []byte, extra http.Header) (Response, error) {\n\t// Implement helixgateway-Query in chapter 07.\n\tpanic(\"implement helixgateway-Query in chapter 07\")\n}\n"
+
+[[edits]]
+name = "graphproxy-Serve"
+chapter = "07"
+file = "backend/graphproxy/graphproxy.go"
+lines = [168, 185]
+starter = "func Serve(ctx context.Context, binding Binding, gateway Querier, recheck func(context.Context) error, admissionWait time.Duration) (*Proxy, error) {\n\t// Implement graphproxy-Serve in chapter 07.\n\tpanic(\"implement graphproxy-Serve in chapter 07\")\n}\n"
+
+[[edits]]
+name = "graphproxy-ServeHTTP"
+chapter = "07"
+file = "backend/graphproxy/graphproxy.go"
+lines = [197, 221]
+starter = "func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\t// Implement graphproxy-ServeHTTP in chapter 07.\n\tpanic(\"implement graphproxy-ServeHTTP in chapter 07\")\n}\n"
+
+[[edits]]
+name = "graphproxy-readQuery"
+chapter = "07"
+file = "backend/graphproxy/graphproxy.go"
+lines = [247, 274]
+starter = "func readQuery(r *http.Request, allowed []string, refuse func(int, string)) ([]byte, http.Header, bool) {\n\t// Implement graphproxy-readQuery in chapter 07.\n\tpanic(\"implement graphproxy-readQuery in chapter 07\")\n}\n"
+
+[[edits]]
+name = "graphproxy-ReadProxy-ServeHTTP"
+chapter = "07"
+file = "backend/graphproxy/readonly.go"
+lines = [118, 159]
+starter = "func (p *ReadProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\t// Implement graphproxy-ReadProxy-ServeHTTP in chapter 07.\n\tpanic(\"implement graphproxy-ReadProxy-ServeHTTP in chapter 07\")\n}\n"
+
+[[edits]]
+name = "ontologyagent-AskingQuery"
+chapter = "07"
+file = "backend/ontologyagent/asking.go"
+lines = [51, 62]
+starter = "func AskingQuery(load, ty, name string) ([]byte, error) {\n\t// Implement ontologyagent-AskingQuery in chapter 07.\n\tpanic(\"implement ontologyagent-AskingQuery in chapter 07\")\n}\n"
+
+[[edits]]
+name = "graphworker-decisions"
+chapter = "08"
+file = "backend/workers/foundry-graph-worker/decisions.go"
+lines = [54, 178]
+starter = "func (r *runner) decisions(ctx context.Context, job *model.FoundryGraphJob, ontologyTOML string, docs []ontologyagent.ExtractDocument,\n\ta *attempt) ([]ontologyagent.ExtractDecision, error) {\n\t// Implement graphworker-decisions in chapter 08.\n\tpanic(\"implement graphworker-decisions in chapter 08\")\n}\n"
+
+[[edits]]
+name = "heal-Finding-Next"
+chapter = "08"
+file = "backend/store/model/foundry_heal.go"
+lines = [96, 121]
+starter = "func (stored *FoundryHealFinding) Next(seen FoundryHealSeen, loadID, versionID string) *FoundryHealFinding {\n\t// Implement heal-Finding-Next in chapter 08.\n\tpanic(\"implement heal-Finding-Next in chapter 08\")\n}\n"
+
+[[edits]]
+name = "heal-audit"
+chapter = "08"
+file = "backend/workers/foundry-heal-worker/run.go"
+lines = [192, 278]
+starter = "func (r *runner) audit(ctx context.Context, due model.FoundryHealDue, runID string, started time.Time) (audited, error) {\n\t// Implement heal-audit in chapter 08.\n\tpanic(\"implement heal-audit in chapter 08\")\n}\n"
+
+[[edits]]
+name = "automation-topological"
+chapter = "08"
+file = "backend/automation/spec.go"
+lines = [440, 474]
+starter = "func (s Spec) topological(trigger string) ([]string, error) {\n\t// Implement automation-topological in chapter 08.\n\tpanic(\"implement automation-topological in chapter 08\")\n}\n"
+
+[[edits]]
+name = "access-Grants-Covers"
+chapter = "08"
+file = "backend/access/grants.go"
+lines = [207, 211]
+starter = "func (g Grants) Covers(in Inputs) bool {\n\t// Implement access-Grants-Covers in chapter 08.\n\tpanic(\"implement access-Grants-Covers in chapter 08\")\n}\n"
+
+[[edits]]
+name = "access-Grants-Part"
+chapter = "08"
+file = "backend/access/grants.go"
+lines = [274, 315]
+starter = "func (g Grants) Part(h Holdings) Part {\n\t// Implement access-Grants-Part in chapter 08.\n\tpanic(\"implement access-Grants-Part in chapter 08\")\n}\n"
+
+[[edits]]
+name = "access-Part-Holds"
+chapter = "08"
+file = "backend/access/grants.go"
+lines = [321, 329]
+starter = "func (p Part) Holds(before Part) bool {\n\t// Implement access-Part-Holds in chapter 08.\n\tpanic(\"implement access-Part-Holds in chapter 08\")\n}\n"
+
+[[edits]]
+name = "foundryread-Read"
+chapter = "09"
+file = "backend/services/foundry-read/read.go"
+lines = [80, 147]
+starter = "func (r *reader) Read(ctx context.Context, req *foundryreadv1.ReadRequest) (*foundryreadv1.ReadResponse, error) {\n\t// Implement foundryread-Read in chapter 09.\n\tpanic(\"implement foundryread-Read in chapter 09\")\n}\n"
+
+[[edits]]
+name = "foundryread-acquire"
+chapter = "09"
+file = "backend/services/foundry-read/read.go"
+lines = [181, 198]
+starter = "func (l *workspaceLimit) acquire(workspaceID string) (release func(), ok bool) {\n\t// Implement foundryread-acquire in chapter 09.\n\tpanic(\"implement foundryread-acquire in chapter 09\")\n}\n"
+
+[[edits]]
+name = "api-ListFoundryReviews"
+chapter = "09"
+file = "backend/api/reviews.go"
+lines = [49, 200]
+starter = "func (s *Service) ListFoundryReviews(ctx context.Context, req *foundryv1.ListFoundryReviewsRequest) (*foundryv1.ListFoundryReviewsResponse, error) {\n\t// Implement api-ListFoundryReviews in chapter 09.\n\tpanic(\"implement api-ListFoundryReviews in chapter 09\")\n}\n"
+
+[[edits]]
+name = "api-foundryFactQuote"
+chapter = "09"
+file = "backend/api/review_labels.go"
+lines = [243, 319]
+starter = "func (s *Service) foundryFactQuote(ctx context.Context, o *foundrymodel.FoundryOntology, load, doc, factKey string, span foundrymodel.FoundryClaimSpan) (string, *float64, error) {\n\t// Implement api-foundryFactQuote in chapter 09.\n\tpanic(\"implement api-foundryFactQuote in chapter 09\")\n}\n"
+
+[[edits]]
+name = "askworker-run"
+chapter = "10"
+file = "backend/workers/foundry-ask-worker/run.go"
+lines = [135, 220]
+starter = "func (r *runner) run(ctx context.Context, q *model.FoundryQuestion, lost func()) (*attempt, error) {\n\t// Implement askworker-run in chapter 10.\n\tpanic(\"implement askworker-run in chapter 10\")\n}\n"
+
+[[edits]]
+name = "askworker-within"
+chapter = "10"
+file = "backend/workers/foundry-ask-worker/run.go"
+lines = [242, 247]
+starter = "func (h heldLoad) within(before heldLoad) bool {\n\t// Implement askworker-within in chapter 10.\n\tpanic(\"implement askworker-within in chapter 10\")\n}\n"
+
+[[edits]]
+name = "integration-serveHTTP"
+chapter = "10"
+file = "backend/integration/http.go"
+lines = [115, 174]
+starter = "func serveHTTP(w http.ResponseWriter, r *http.Request, tool string, resolve ResolveHTTP, bodyTimeout time.Duration) {\n\t// Implement integration-serveHTTP in chapter 10.\n\tpanic(\"implement integration-serveHTTP in chapter 10\")\n}\n"
+
+[[edits]]
+name = "integration-httpClientToken"
+chapter = "10"
+file = "backend/integration/http.go"
+lines = [197, 200]
+starter = "func httpClientToken(caller, key string) string {\n\t// Implement integration-httpClientToken in chapter 10.\n\tpanic(\"implement integration-httpClientToken in chapter 10\")\n}\n"
+
+[[edits]]
+name = "local-integrationHosts"
+chapter = "10"
+file = "backend/local/integration.go"
+lines = [148, 154]
+starter = "func integrationHosts(siteOrigin string) map[string]bool {\n\t// Implement local-integrationHosts in chapter 10.\n\tpanic(\"implement local-integrationHosts in chapter 10\")\n}\n"
+
+[[edits]]
+name = "dashboard-PublicQuery"
+chapter = "10"
+file = "backend/dashboard/snapshot.go"
+lines = [139, 148]
+starter = "func PublicQuery(echo json.RawMessage) (json.RawMessage, error) {\n\t// Implement dashboard-PublicQuery in chapter 10.\n\tpanic(\"implement dashboard-PublicQuery in chapter 10\")\n}\n"
+
+[[edits]]
+name = "dashboard-Public"
+chapter = "10"
+file = "backend/dashboard/snapshot.go"
+lines = [155, 186]
+starter = "func Public(answer json.RawMessage) (json.RawMessage, error) {\n\t// Implement dashboard-Public in chapter 10.\n\tpanic(\"implement dashboard-Public in chapter 10\")\n}\n"
+
+[[edits]]
+name = "assess-attempt"
+chapter = "11"
+file = "backend/workers/foundry-ask-worker/assess.go"
+lines = [130, 208]
+starter = "func (a *assessor) attempt(ctx context.Context, claimed *model.FoundryWorkflowAssessment) model.FoundryWorkflowAssessmentOutcome {\n\t// Implement assess-attempt in chapter 11.\n\tpanic(\"implement assess-attempt in chapter 11\")\n}\n"
+
+[[edits]]
+name = "api-insightTotals"
+chapter = "11"
+file = "backend/api/workflow_insights.go"
+lines = [191, 254]
+starter = "func insightTotals(runs []*foundrymodel.FoundryWorkflowInsightRun) *foundryv1.FoundryWorkflowInsightTotals {\n\t// Implement api-insightTotals in chapter 11.\n\tpanic(\"implement api-insightTotals in chapter 11\")\n}\n"
+
+[[edits]]
+name = "probe-probe"
+chapter = "11"
+file = "backend/workers/foundry-ask-worker/probe.go"
+lines = [126, 205]
+starter = "func (p *prober) probe(ctx context.Context, c *model.FoundryAIConfig) (model.FoundryAIProbeOutcome, error) {\n\t// Implement probe-probe in chapter 11.\n\tpanic(\"implement probe-probe in chapter 11\")\n}\n"
+
+[[edits]]
+name = "revise-run"
+chapter = "11"
+file = "backend/workers/foundry-ontology-worker/revise.go"
+lines = [51, 180]
+starter = "func (r *reviser) run(ctx context.Context, gen *model.OntologyGeneration) (revisionResult, error) {\n\t// Implement revise-run in chapter 11.\n\tpanic(\"implement revise-run in chapter 11\")\n}\n"

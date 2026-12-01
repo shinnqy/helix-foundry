@@ -1,59 +1,90 @@
-# 第 12 章：收尾——高频排错清单、已知边界与自查练习
+# 第 12 章：全栈合拢、前端复用与最终验收
 
-如果你从第 1 章一步步写到这里，现在手里已经有了一套与 Helix Foundry 核心架构同构的企业级本体与知识图谱平台。这一章帮你把最容易踩的坑、系统刻意保留的架构边界，以及检验自己是否真正吃透的自查题整理成速查手册。
+**上一章留下的状态**：你已经亲手把 Helix Foundry 后端最核心的 **60 个生产函数** 从第 2 章一路填回到第 11 章，整个 `backend/` 已经和原项目固定提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8` 完全一致。
+
+**本章要做的事**：
+1. 按约定直接复用复制前端站点（`src/`、`public/`、`Dockerfile`、`package.json` 等）、本地订阅代理（`agent-host/`）和业务接入样例（`examples/ask_tool.py`），让 `$LEARN` 合拢成一个完整可启动的全栈工程；
+2. 跑通最终四项整仓验收：**`steps.py audit 12`**、**`steps.py check 12`**、**`go build ./...` / `go vet ./...`** 以及 **本地 Docker 全栈启动**；
+3. 留下一份实战高频排错清单、架构已知边界和自查题，方便你后续独立开发类似系统时随时查阅。
+
+## 12.1 一键合拢前端与辅助工具
+
+本章没有新的手写函数，直接用 `steps.py support 12` 把前端、本地代理和示例脚本复制到 `$LEARN`：
+
+```bash
+python3 "$UPSTREAM/guide/tools/steps.py" support 12 "$LEARN"
+```
+
+## 12.2 最终整仓验收
+
+依次运行以下 4 步，确认你的 `$LEARN` 目录与原项目固定提交逐字节一致、编译无警告、并可拉起全栈：
+
+```bash
+# 1. 校验全指南 60 个手写片段与固定提交 9ffd68f0 逐字节一致
+python3 "$UPSTREAM/guide/tools/steps.py" audit 12
+
+# 2. 逐文件比对你的学习目录 "$LEARN" 与第 12 章基准树（含全部前后端文件）
+python3 "$UPSTREAM/guide/tools/steps.py" check 12 "$LEARN"
+
+# 3. 后端全量编译与静态检查
+cd "$LEARN/backend"
+go build ./...
+go vet ./...
+
+# 4. 可选：如需带真实 MySQL/PostgreSQL 跑全套后端集成测试（需要 Docker）
+docker compose -f compose.test.yaml up -d --wait
+HELIX_TEST_ROOT_DSN='root:helix@tcp(127.0.0.1:3307)/' go test ./...
+docker compose -f compose.test.yaml down -v
+```
+
+如果想在本地拉起包含前端 UI、你亲手写完的后端、Ontology Agent、HelixDB、SeaweedFS 和 Acme Corp 示例库在内的完整单机栈：
+
+```bash
+cd "$LEARN"
+FOUNDRY_IMAGE=helix-foundry/foundry:local FOUNDRY_SITE_IMAGE=helix-foundry/site:local \
+  docker compose build foundry site
+FOUNDRY_IMAGE=helix-foundry/foundry:local FOUNDRY_SITE_IMAGE=helix-foundry/site:local \
+  docker compose up -d --wait
+# 浏览器打开 http://localhost:3000 即可体验完整产品！
+```
 
 ---
 
-## 12.1 实战高频排错清单
+## 12.3 实战高频排错清单
 
-| 症状 | 最可能的原因 | 排查与修复（对应章节） |
-|---|---|---|
-| **Worker 续约动不动报 `lease lost` 误杀正常任务** | MySQL DSN 没开 `ClientFoundRows=true`，导致同毫秒 `UPDATE` 返回 `RowsAffected() == 0` | 检查 `openDB` 里 `mc.ClientFoundRows = true`（第 2 章） |
-| **高并发时 MySQL 频繁报 `Error 1213: Deadlock`** | 不同事务锁表顺序不一致 | 严格遵守本项目的全局加锁顺序：`foundry_ontologies (ORDER BY created_at, id)` → `connectors` → `foundry_document_sets (ORDER BY id)` → `foundry_documents / connector_tables`（第 3 章） |
-| **PostgreSQL 同步报错找不到主键或外键** | 用只读账号查了 `information_schema`，PG 对非表 owner 隐藏约束 | 改查 `pg_catalog.pg_constraint`（第 3 章） |
-| **删除 PG 连接器几周后客户数据库磁盘满了** | 没删除 PostgreSQL 逻辑复制槽 `helix_foundry_<id>`，WAL 无法回收 | 实现 `Releaser.Release` 并接入后台 `ListStrandedConnectorCursors` 定期清槽（第 3 章） |
-| **两次全量同步数据没变却反复上传 S3 并刷图** | 直接对 `.jsonl.gz` 文件算 SHA-256，受数据库扫描行序影响 | 改用先按 `Key` 排序的顺序无关 `snapshot.Digest`（第 3 章） |
-| **S3 加载图谱中途报 `404 NoSuchKey`** | 后台快照回收任务删掉了正在运行中的加载任务所依赖的老快照 | 首次尝试时把快照钉进 `foundry_load_jobs.sources`，清理时过滤 `ListPinnedSnapshotKeys`（第 3、6 章） |
-| **浏览器直传 Presigned PUT 报签名或校验和错** | 本地 SeaweedFS 与 AWS SDK 默认校验和模式不兼容，或签名地址与浏览器访问地址不同 | 配置 `RequestChecksumCalculationWhenRequired`，并让 `BaseEndpoint` 使用浏览器实际可达的 `http://localhost:8333`（第 4 章） |
-| **本体草案生成成功却被拒绝加载进图谱** | 草案状态为 `budget_exhausted`，或 `Rules.Evaluated < Rules.Count` | 检查 `LoadRefusal()` 条件：只有 `done` 且所有规则完成评估的 `agent_bundle` 才允许加载（第 5、6 章） |
-| **图加载卡在“建索引”或一直重跑** | HelixDB 后台仍在建属性索引，返回了 `indexes_pending` | 识别 `indexes_pending` 走不扣重试次数的退避重入队（最多等 2 小时），不要直接判失败（第 6 章） |
-| **图探索器展开某个节点耗时 >10 秒甚至浏览器崩溃** | 撞上了几万条边的超级节点，或直接查了 `in_e(node)` | 改用 `count(limit(out(node), 1001))` 探针，超过 1000 边停止自动展开；分页用字面量 `limit`（第 7、9 章） |
-| **中文或 MDX 文档引文高亮全部错位** | 直接拿 Rust 的 UTF-8 字节偏移去调 JS 的 `string.slice()`，或删除而非等长替换了 MDX 代码 | 引入 `utf16At` 做 UTF-8→UTF-16 映射，并用 `BlankMDX` 做等长空格脱敏（第 4、9 章） |
-| **本地 Ollama 跑长 Prompt 回答莫名截断或胡言乱语** | 走了 Ollama 的 `/v1` 兼容端点无法设置 `num_ctx`，被静默截断在 4096 | 改走 Ollama 原生 `/api/chat` 并显式传 `num_ctx: 65536`，同时限制 `MaxCallsInFlight = 1`（第 6 章） |
-
----
-
-## 12.2 这套架构的已知边界（知道它不能做什么，同样重要）
-
-好工程师不仅知道系统能做什么，更清楚它的设计权衡与边界（均来自真实源码现状）：
-
-1. **单机 HelixDB 无物理多租户隔离**：单机版所有本体的 Load 共享一个无鉴权 HelixDB 实例，靠 `foundry_load` 属性做逻辑隔离；生产多租户部署必须配合带 `ProvisionerKey` 与 `X-Helix-Tenant-ID` 的网关和租户隔离。
-2. **审核/自愈审计不做跨轮次断点续传**：`foundry-heal-worker` 每次完整审计按每页 1,000 份文档遍历，上限 4 小时；如果某个高频连接器每几分钟就触发一次图谱刷新，审计会因礼让写任务而不断中断难以完成——后续可扩展为可跨轮次续传的审计游标。
-3. **无内置离线黄金评测集**：本仓库聚焦在线生产评测（`Assess`、分层随机抽样、`ReviseEval`、`Check`、`Probe`），如果你要微调或自研底层抽取模型，需要在外部额外维护一份固定域的 Golden Set 配合三臂 `Check` 运行。
-4. **文档原生解析覆盖面**：目前覆盖 Markdown/MDX/TXT、CSV/TSV/JSON/JSONL/Parquet 与有文本层的 PDF；扫描版纯图片 PDF（需外部 OCR）与 `.docx` 未内建解析器。
-5. **图探索不提供无界最短路径搜索**：为了保证任意规模图谱下的响应时间硬可控，探索器刻意不做全图无界最短路径，而是采用 Hub 种子两跳采样 + 游标分页展开 + 业务层强类型路径查询 `OntologyQuery`。
+| 症状 | 最可能的原因 | 定位与修复（对应章节） |
+| --- | --- | --- |
+| **Worker 续约动不动报 `lease lost` 误杀正常任务** | MySQL DSN 没开 `ClientFoundRows=true`，同毫秒 `UPDATE` 返回 `RowsAffected() == 0` | 检查 `openDB` 里 `mc.ClientFoundRows = true`（第 2 章） |
+| **高并发时 MySQL 频繁报 `Error 1213: Deadlock`** | 不同事务锁表顺序不一致 | 严格遵守全局加锁顺序：`foundry_ontologies (ORDER BY created_at, id)` → `connectors` → `foundry_document_sets (ORDER BY id)` → `foundry_documents / connector_tables`（第 3 章） |
+| **PostgreSQL 只读账号同步找不到主/外键** | 查了 `information_schema`，PG 对非表 owner 隐藏约束 | 改查 `pg_catalog.pg_constraint`（第 3 章） |
+| **删除 PG 连接器后客户库磁盘持续上涨** | 未清理 PG 逻辑复制槽 `helix_foundry_<id>`，WAL 无法回收 | 实现 `Releaser.Release` 并接入后台 `ListStrandedConnectorCursors` 清槽（第 3 章） |
+| **两次全量同步数据未变却反复上传 S3 刷图** | 直接对文件算 SHA-256，受扫描行序影响 | 改用先去重再按 `(Key, Row)` 排序的 `snapshot.Digest`（第 3 章） |
+| **加载图谱中途 S3 报 `404 NoSuchKey`** | 快照清扫器删掉了正在运行加载任务依赖的老快照 | 首次尝试把快照钉进 `foundry_load_jobs.sources`，清扫过滤 `ListPinnedSnapshotKeys`（第 3、6 章） |
+| **WASM PDF 提取 Emoji 或生僻字变 `U+FFFD`** | 用了逐 UTF-16 码元读取的 `GetPageText` | 改用整页一次解码的 `FPDFText_CountChars` + `FPDFText_GetText`（第 4 章） |
+| **MDX 文档引文高亮全部错位** | 直接删掉了 `import`/`{expr}` 而非等长空格覆盖 | 必须用字节保长的 `BlankMDX`，前端按 `utf16At` 映射 UTF-8 偏移（第 4、9 章） |
+| **本体草案生成完成但拒绝加载进图库** | 状态为 `budget_exhausted` 或 `Rules.Evaluated != Rules.Count` | 检查 `LoadRefusal` 准入条件，所有 Datalog 规则必须完成数据实测（第 6 章） |
+| **只读代理 `ReadProxy` 面临重复键走私风险** | 只校验 `request_type` 却转发原始字节流 | 必须 `Unmarshal` 到 map 校验后再 `json.Marshal` 重序列化转发（第 7 章） |
+| **受限成员在长 `Ask` 期间被撤权后仍看到答案** | 只在提问开始时校验过一次授权 | 跑完 `r.ask` 落盘前再调 `r.granted` + `still.within(held)` 复验（第 8、10 章） |
+| **本地 Ollama 跑长 Prompt 静默截断** | 走了 `/v1` 兼容端点无法设置 `num_ctx` | 改走原生 `/api/chat` 显式传 `num_ctx: 65536` 并限单并发（第 6 章） |
 
 ---
 
-## 12.3 自查题：不看指南，试着向别人讲清楚这 8 个问题
+## 12.4 架构已知边界
 
-如果你能不翻前文、流利答出这 8 个问题，说明你已经彻底吃透了 Helix Foundry 的核心架构：
-
-1. **MySQL 队列**：为什么 `active_key` 是可空的 `TINYINT`（活跃时为 `1`、结束时置 `NULL`），而不是 `BOOLEAN`？为什么 `attempts` 必须在认领时 `+1` 而不是在失败时 `+1`？
-2. **数据接入**：为什么 `secretbox.Seal` 要把 `keyID` 和 `"connector:" + connectorID` 放进 AES-GCM 的 AAD？为什么 PostgreSQL CDC 消费 WAL 后还要按主键回查数据库，而不是直接用 WAL 里的列值？
-3. **本体设计**：`ontology.toml` 里的 Keyed 实体和 Named 实体在 HelixDB 里分别靠什么字段锚定身份？为什么 Datalog 派生规则（`[rules.*]`）要“读时求值”而不是“写时物化”？
-4. **Agent 协同**：为什么文档抽取的 LLM 制品（Artifact）要在流式回调中间就先落 S3？当工作区本月抽取预算只剩 `$0` 时，为什么依然要以 `max_usd = 0` 调用一次 `Extract`？
-5. **HelixDB 安全**：`graphproxy.ReadProxy` 为什么把请求体 JSON `Unmarshal` 校验完 `request_type == "read"` 之后，还要重新 `json.Marshal` 一遍再转发？`GraphWorker` 的租约硬围栏时间为什么要设成 `Lease - HelixTimeoutSecs`？
-6. **数据治理**：为什么审核一条文档里的 `"Northwind"` 消歧决策，能花 `$0` 瞬间让另外 14 份文档里的悬空关系全部连上？
-7. **图探索与高亮**：在 HelixDB 上探测超级节点度数，为什么用 `count(limit(out(node), 1001))` 而不用 `count(in_e(node))`？为什么 `BlankMDX` 要用等长空格替换代码而不是直接删掉？
-8. **评测体系**：审核队列为什么要每 9 张高优卡插 1 张跨 6 个置信度桶的随机卡，且由后端亲自去 HelixDB 查置信度？为什么 `Check` 自愈门禁要跑**三臂**（`base_replay` / `base_fresh` / `draft`）而不是两臂？
+1. **外部闭源/独立引擎边界**：Rust `ontology-agent` 引擎与 HelixDB 的内部源码不在本仓库内，通过固定版本的容器镜像与 `contract/ontology_agent/4.26.0` JSON Schema 契约解耦协同。
+2. **单机 HelixDB 逻辑隔离**：单机模式多个本体共用一个无鉴权 HelixDB，靠 `foundry_load` 属性隔离；生产多租户必须启用控制面 `ProvisionerKey` 与 `X-Helix-Tenant-ID`。
+3. **无内置离线黄金评测集**：本仓库聚焦在线 6 层生产评测（`Assess`、分层随机抽样+双盲、`ReviseEval`、三臂 `Check`、`Probe`、契约回归），若需微调模型可在外部维护固定域 Golden Set 配合三臂 `Check` 运行。
+4. **文档原生解析边界**：覆盖 MD/MDX/TXT、CSV/TSV/JSON/JSONL/Parquet 与有文本层的 PDF；扫描版纯图片 PDF（需外部 OCR）与 `.docx` 尚未内置。
 
 ---
 
-## 12.4 进阶动手练习
+## 12.5 自查题：不看正文，试着讲清楚这 8 个问题
 
-完成基础版 `my-foundry` 后，可以挑 1～2 个方向继续挑战：
-
-1. **自己写一个迷你版 Ontology Agent（Python 或 Go）**：实现 `GetInfo`、`Ingest`（读 `mappings.toml` 往 HelixDB 发 `/v2/query` 写入节点/边/证据）和 `Ask`（用 Claude/OpenAI Tool Calling 查 HelixDB 并输出符合 `contract/ontology_agent/ask_result.json` 的带引用回答），并用 `ajv` 跑通契约校验！
-2. **实现一个新连接器**：按第 3 章的 `Kind` + `ChangeReader` 接口，为飞书多维表格或 Jira 写一个带 `429` 退避和时间戳回拨（`ChangeOverlap = 2m`）的连接器并挂进 `Catalog`。
-3. **跑一次真实三臂评测**：选 20 份自己的 Markdown 文档，改写某条 Link 的描述，分别跑 `base_replay`、`base_fresh` 和 `draft`，亲手算出底噪与 `Shift`，体会统计门禁的威力。
+1. 为什么 `openDB` 必须开 `ClientFoundRows = true`？为什么 `claimLease` 的 `attempts+1` 写在认领时而不是失败时？
+2. 为什么 `guard.permits` 必须单独判断 `nat64` 和 `sixToFour` 并递归检查？为什么 `DialContext` 要先解析再直拨 IP？
+3. 为什么 `PDFs.Text` 宁可自己调三个底层 API（`LoadPage`/`CountChars`/`GetText`）也不用现成的 `GetPageText`？
+4. 为什么 `FoundryNormName` 要单独处理 `\u0130`、希腊词尾 `ς` 和 `joinsDot()`？
+5. 为什么 `GraphWorker.renewLease` 里 `renewed := time.Now()` 要记在调用续约 RPC **之前**，且用 `Lease - HelixTimeoutSecs` 建本地 `fence` 定时器？
+6. 为什么 `ReadProxy.ServeHTTP` 校验完 `request_type == "read"` 后还要重新 `json.Marshal(envelope)` 一遍？
+7. 为什么 `AskWorker.run` 里 `defer release()` 必须写在 `defer endCall()` 之前？以及为什么 `access.Part.Holds` 里 `withheld` 的子集方向和 `tables` 刚好相反？
+8. 为什么自愈门禁 `Check` 要跑**三臂**（`base_replay` / `base_fresh` / `draft`）而不是两臂 A/B？
