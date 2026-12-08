@@ -17,9 +17,9 @@
 
 | 原项目功能 | 教程覆盖 | 实际写过什么，还有哪段使用配套 | 章节与源码 |
 | --- | --- | --- | --- |
-| 单机入口、DB 打开与逆序停机 | **逐章实现** | 手写 `main`、`run`、`openDB`（`ClientFoundRows=true`）、`serve`（`errgroup` + 逆序 `Stop`）；`koanf` 分层配置、`init-secrets` 与 `dig` Worker 装配由配套提供 | [第 2 章](02-walking-skeleton.md)、[main.go](../backend/cmd/foundry/main.go)、[run.go](../backend/cmd/foundry/run.go) |
-| MySQL 队列、`active_key` 与泛型租约 | **逐章实现** | 手写泛型 `claimLease[T]`（`FOR UPDATE SKIP LOCKED` + 认领递增 `attempts`）；各业务队列 SQL 与嵌入式 `migrations/` 由配套提供 | [第 2 章](02-walking-skeleton.md)、[store.go](../backend/store/store.go)、[connector_syncs.go](../backend/store/connector_syncs.go) |
-| 通用 Worker 节拍与基础设施 | **部分展开** | 手写 `tasks.Tick`；Prometheus 指标包装 `Guarded`、`grpc-gateway` (`bufconn`) 端点与日志中间件由配套提供 | [第 2 章](02-walking-skeleton.md)、[worker.go](../backend/server/tasks/worker.go)、[endpoint.go](../backend/server/endpoint/endpoint.go) |
+| 通用 Worker 节拍与最小可运行骨架 | **逐章实现与部分展开** | 第 2 章在仅有 11 个文件的极简工作区里手写 `tasks.Tick` 与最小 `cmd/foundry/main.go`（探针 + 优雅停机）；Prometheus 指标包装 `Guarded`、`grpc-gateway` (`bufconn`) 端点与日志中间件配套 | [第 2 章](02-walking-skeleton.md)、[worker.go](../backend/server/tasks/worker.go)、[endpoint.go](../backend/server/endpoint/endpoint.go) |
+| MySQL 队列、`active_key` 与泛型租约 | **逐章实现** | 手写泛型 `claimLease[T]`（`FOR UPDATE SKIP LOCKED` + 认领递增 `attempts`）；各业务队列 SQL 与嵌入式 `migrations/` 由配套提供 | [第 5 章](05-ontology-modeling.md)、[store.go](../backend/store/store.go)、[connector_syncs.go](../backend/store/connector_syncs.go) |
+| 完整单机入口、DB 打开与逆序停机 | **逐章实现** | 第 11 章全部子系统就位后，把最小骨架升级为完整生产 `main`、`run`、`openDB`（`ClientFoundRows=true`）、`serve`（`errgroup` + 逆序 `Stop`）；`koanf` 分层配置、`init-secrets` 与 `dig` Worker 装配配套 | [第 11 章](11-evaluation-and-quality.md)、[main.go](../backend/cmd/foundry/main.go)、[run.go](../backend/cmd/foundry/run.go) |
 
 ---
 
@@ -30,11 +30,11 @@
 | 轮换 AES-256-GCM 凭证密封 | **逐章实现** | 手写 `NewKeyring`、`Seal`、`Open`（含绑定 `keyID` + `context` 的 AAD 与不透明 `ErrOpen`） | [第 3 章](03-connectors-and-sync.md)、[secretbox.go](../backend/pkg/secretbox/secretbox.go) |
 | SSRF 与 DNS Rebinding 防护 | **逐章实现** | 手写 `Guard.permits`（含 NAT64/6to4 递归拆包）与 `Guard.DialContext`（先解析后直拨已验 IP）；`Resolve` 与 `blockedPrefixes` 配套 | [第 3 章](03-connectors-and-sync.md)、[guard.go](../backend/connector/guard.go) |
 | PostgreSQL 统一快照与流式拷贝 | **部分展开** | 手写 `SourceSnapshot`（`RepeatableRead` + `idle_in_transaction_session_timeout=0`）与 `pgCopyRows`（`row_to_json`）；`Discover` 与 `pgoutput` CDC 槽协议在同包配套 | [第 3 章](03-connectors-and-sync.md)、[postgres.go](../backend/connector/postgres.go)、[postgres_cdc.go](../backend/connector/postgres_cdc.go) |
-| 其余 14 种连接器（MySQL/S3/Events/11 SaaS） | **配套复用** | 遵循代表性选材原则，不重复手写雷同连接器；MySQL Binlog/GTID、S3 追加检测、API 事件源与 11 个 SaaS 连接器由 `support` 带入 | [第 3 章](03-connectors-and-sync.md)、[connector/](../backend/connector/) |
+| 其余 14 种连接器（MySQL/S3/Events/11 SaaS） | **配套复用** | 遵循代表性选材原则，不重复手写雷同连接器；MySQL Binlog/GTID、S3 追加检测、API 事件源与 11 个 SaaS 连接器由 `support 03` 带入 | [第 3 章](03-connectors-and-sync.md)、[connector/](../backend/connector/) |
 | 不可变快照摘要与差分 | **逐章实现与部分展开** | 手写顺序无关 `Digest` 与低内存哈希差分 `Compare`（含窗口表跳过删除）；`Writer` 与磁盘 `ChangeSet.Merge` 配套 | [第 3 章](03-connectors-and-sync.md)、[snapshot/changes.go](../backend/snapshot/changes.go) |
-| 同步编排器 `Syncer` | **部分展开** | 手写 6 条件增量/全量决策 `readMode`（含定期对账与主键漂移退全量）；全量/增量主循环、OAuth 刷新与文档流并发发布配套 | [第 3 章](03-connectors-and-sync.md)、[syncer.go](../backend/syncer/syncer.go) |
 | 文件源预算与两遍类型推断 | **部分展开** | 手写 `budgetReader.Read`（防压缩炸弹与超长单行）与类型格 `join`；`Layout` 湖表过滤与 CSV/JSON/Parquet 读取器配套 | [第 4 章](04-files-and-documents.md)、[budget.go](../backend/filesource/budget.go)、[schema.go](../backend/filesource/schema.go) |
 | MDX 字节保长脱敏与 WASM PDFium | **逐章实现与部分展开** | 手写 `BlankMDX`、`mdxBlanker.run` 与完整 `PDFs.Text`（`AfterFunc` 强杀、`FPDFText_GetText` 保留非 BMP 字符、`\f` 分页、扫描件检测）；Presigned PUT 直传 API 与 `foundry-document-worker` 配套 | [第 4 章](04-files-and-documents.md)、[mdx.go](../backend/document/mdx.go)、[pdf.go](../backend/document/read/pdf.go) |
+| 同步编排器 `Syncer` | **部分展开** | 随 `store` 在第 5 章引入，手写 6 条件增量/全量决策 `readMode`（含定期对账与主键漂移退全量）；全量/增量主循环、OAuth 刷新与文档流并发发布配套 | [第 5 章](05-ontology-modeling.md)、[syncer.go](../backend/syncer/syncer.go) |
 
 ---
 
@@ -42,9 +42,9 @@
 
 | 原项目功能 | 教程覆盖 | 实际写过什么，还有哪段使用配套 | 章节与源码 |
 | --- | --- | --- | --- |
-| Ontology 解析、校验与规范化 | **逐章实现与部分展开** | 手写 `ontology.Parse`、`ontology.Validate`、`FoundryNormName`、`TableSourceID`、`ParseDocumentRoutes`、`SetCurrentOntologyVersion`（`<=>` CAS + 决策裁剪）；`decodeFoundryKey` 与其余 Store 方法配套 | [第 5 章](05-ontology-modeling.md)、[ontology.go](../backend/ontology/ontology.go)、[routes.go](../backend/ontologyagent/routes.go)、[ontology_versions.go](../backend/store/ontology_versions.go) |
-| Ontology Agent 协同（建模/增量/围栏） | **逐章实现与部分展开** | 手写 `NewModelKey`、`LoadRefusal`、完整多轮建模状态机 `Generator.Run`、`fitsChangeFile` Diff Reload 准入与 `Task.renewLease` 租约硬围栏；14 RPC gRPC 桩、AI 厂商解析 `ai/`、People Enrichment 与 `Extract` 消费流配套 | [第 6 章](06-ontology-agent-pipeline.md)、[key.go](../backend/ontologyagent/key.go)、[generator.go](../backend/ontologyagent/generator.go)、[changes.go](../backend/workers/foundry-graph-worker/changes.go)、[task.go](../backend/workers/foundry-graph-worker/task.go) |
-| HelixDB 网关、`graphproxy` 与直读 AST | **逐章实现** | 手写 `helixgateway.Client.Query`、`graphproxy.Serve`/`ServeHTTP`/`readQuery`、`ReadProxy.ServeHTTP`（重序列化防重复键走私）与 `AskingQuery`；429/503 退避 `forwarder` 与绑定重检器配套 | [第 7 章](07-helixdb-and-knowledge-graph.md)、[helixgateway.go](../backend/pkg/helixgateway/helixgateway.go)、[graphproxy.go](../backend/graphproxy/graphproxy.go)、[readonly.go](../backend/graphproxy/readonly.go)、[asking.go](../backend/ontologyagent/asking.go) |
+| Ontology 解析、校验与版本 CAS | **逐章实现与部分展开** | 手写 `ontology.Parse`、`ontology.Validate`、`FoundryNormName`、`SetCurrentOntologyVersion`（`<=>` CAS + 决策裁剪）；`decodeFoundryKey` 与其余 Store 方法配套 | [第 5 章](05-ontology-modeling.md)、[ontology.go](../backend/ontology/ontology.go)、[ontology_versions.go](../backend/store/ontology_versions.go) |
+| Ontology Agent 建模与映射路由 | **逐章实现与部分展开** | 手写 `TableSourceID`、`ParseDocumentRoutes`、`NewModelKey`、`LoadRefusal`、完整多轮建模状态机 `Generator.Run`；14 RPC gRPC 桩、AI 厂商解析 `ai/` 与契约目录 `contract/` 配套 | [第 6 章](06-ontology-agent-pipeline.md)、[ask.go](../backend/ontologyagent/ask.go)、[routes.go](../backend/ontologyagent/routes.go)、[key.go](../backend/ontologyagent/key.go)、[generator.go](../backend/ontologyagent/generator.go) |
+| HelixDB 网关、`graphproxy` 与图谱增量加载 | **逐章实现与部分展开** | 手写 `helixgateway.Client.Query`、`graphproxy.Serve`/`ServeHTTP`/`readQuery`、`ReadProxy.ServeHTTP`（重序列化防重复键走私）、`AskingQuery`、`fitsChangeFile` Diff Reload 准入与 `Task.renewLease` 租约硬围栏；429/503 退避 `forwarder`、People Enrichment 与 `Extract` 消费流配套 | [第 7 章](07-helixdb-and-knowledge-graph.md)、[helixgateway.go](../backend/pkg/helixgateway/helixgateway.go)、[graphproxy.go](../backend/graphproxy/graphproxy.go)、[readonly.go](../backend/graphproxy/readonly.go)、[changes.go](../backend/workers/foundry-graph-worker/changes.go)、[task.go](../backend/workers/foundry-graph-worker/task.go) |
 
 ---
 
@@ -112,12 +112,7 @@ Generator.Run (Turn + needs_input) → LoadRefusal → GraphWorker (fitsChangeFi
 
 | 章 | 实现单元 | 来源 |
 | --- | --- | --- |
-| 02 | `foundry-main` | [backend/cmd/foundry/main.go:27-54](../backend/cmd/foundry/main.go#L27-L54) |
-| 02 | `foundry-run` | [backend/cmd/foundry/run.go:102-162](../backend/cmd/foundry/run.go#L102-L162) |
-| 02 | `foundry-openDB` | [backend/cmd/foundry/run.go:182-215](../backend/cmd/foundry/run.go#L182-L215) |
-| 02 | `foundry-serve` | [backend/cmd/foundry/run.go:390-430](../backend/cmd/foundry/run.go#L390-L430) |
-| 02 | `store-claimLease` | [backend/store/store.go:617-655](../backend/store/store.go#L617-L655) |
-| 02 | `tasks-Tick` | [backend/server/tasks/worker.go:89-101](../backend/server/tasks/worker.go#L89-L101) |
+| 02 | `tasks-Tick`（另含手写最小骨架 `cmd/foundry/main.go`） | [backend/server/tasks/worker.go:89-101](../backend/server/tasks/worker.go#L89-L101) |
 | 03 | `secretbox-NewKeyring` | [backend/pkg/secretbox/secretbox.go:31-54](../backend/pkg/secretbox/secretbox.go#L31-L54) |
 | 03 | `secretbox-Seal` | [backend/pkg/secretbox/secretbox.go:59-66](../backend/pkg/secretbox/secretbox.go#L59-L66) |
 | 03 | `secretbox-Open` | [backend/pkg/secretbox/secretbox.go:69-79](../backend/pkg/secretbox/secretbox.go#L69-L79) |
@@ -127,29 +122,30 @@ Generator.Run (Turn + needs_input) → LoadRefusal → GraphWorker (fitsChangeFi
 | 03 | `postgres-pgCopyRows` | [backend/connector/postgres.go:349-368](../backend/connector/postgres.go#L349-L368) |
 | 03 | `snapshot-Digest` | [backend/snapshot/changes.go:129-143](../backend/snapshot/changes.go#L129-L143) |
 | 03 | `snapshot-Compare` | [backend/snapshot/changes.go:299-373](../backend/snapshot/changes.go#L299-L373) |
-| 03 | `syncer-readMode` | [backend/syncer/syncer.go:501-526](../backend/syncer/syncer.go#L501-L526) |
 | 04 | `filesource-budgetRead` | [backend/filesource/budget.go:45-67](../backend/filesource/budget.go#L45-L67) |
 | 04 | `filesource-join` | [backend/filesource/schema.go:59-75](../backend/filesource/schema.go#L59-L75) |
 | 04 | `document-BlankMDX` | [backend/document/mdx.go:30-34](../backend/document/mdx.go#L30-L34) |
 | 04 | `document-mdxBlanker-run` | [backend/document/mdx.go:49-66](../backend/document/mdx.go#L49-L66) |
 | 04 | `pdf-Text` | [backend/document/read/pdf.go:155-240](../backend/document/read/pdf.go#L155-L240) |
+| 05 | `store-claimLease` | [backend/store/store.go:617-655](../backend/store/store.go#L617-L655) |
+| 05 | `syncer-readMode` | [backend/syncer/syncer.go:501-526](../backend/syncer/syncer.go#L501-L526) |
 | 05 | `ontology-Parse` | [backend/ontology/ontology.go:93-104](../backend/ontology/ontology.go#L93-L104) |
 | 05 | `ontology-Validate` | [backend/ontology/ontology.go:108-202](../backend/ontology/ontology.go#L108-L202) |
 | 05 | `model-FoundryNormName` | [backend/store/model/foundry_review_decisions.go:539-570](../backend/store/model/foundry_review_decisions.go#L539-L570) |
-| 05 | `ontologyagent-TableSourceID` | [backend/ontologyagent/ask.go:154-157](../backend/ontologyagent/ask.go#L154-L157) |
-| 05 | `ontologyagent-ParseDocumentRoutes` | [backend/ontologyagent/routes.go:28-62](../backend/ontologyagent/routes.go#L28-L62) |
 | 05 | `store-SetCurrentOntologyVersion` | [backend/store/ontology_versions.go:232-248](../backend/store/ontology_versions.go#L232-L248) |
+| 06 | `ontologyagent-TableSourceID` | [backend/ontologyagent/ask.go:154-157](../backend/ontologyagent/ask.go#L154-L157) |
+| 06 | `ontologyagent-ParseDocumentRoutes` | [backend/ontologyagent/routes.go:28-62](../backend/ontologyagent/routes.go#L28-L62) |
 | 06 | `ontologyagent-NewModelKey` | [backend/ontologyagent/key.go:25-30](../backend/ontologyagent/key.go#L25-L30) |
 | 06 | `ontologyagent-LoadRefusal` | [backend/ontologyagent/generator.go:168-188](../backend/ontologyagent/generator.go#L168-L188) |
 | 06 | `ontologyagent-Generator-Run` | [backend/ontologyagent/generator.go:229-396](../backend/ontologyagent/generator.go#L229-L396) |
-| 06 | `graphworker-fitsChangeFile` | [backend/workers/foundry-graph-worker/changes.go:47-75](../backend/workers/foundry-graph-worker/changes.go#L47-L75) |
-| 06 | `graphworker-renewLease` | [backend/workers/foundry-graph-worker/task.go:357-402](../backend/workers/foundry-graph-worker/task.go#L357-L402) |
 | 07 | `helixgateway-Query` | [backend/pkg/helixgateway/helixgateway.go:70-109](../backend/pkg/helixgateway/helixgateway.go#L70-L109) |
 | 07 | `graphproxy-Serve` | [backend/graphproxy/graphproxy.go:168-185](../backend/graphproxy/graphproxy.go#L168-L185) |
 | 07 | `graphproxy-ServeHTTP` | [backend/graphproxy/graphproxy.go:197-221](../backend/graphproxy/graphproxy.go#L197-L221) |
 | 07 | `graphproxy-readQuery` | [backend/graphproxy/graphproxy.go:247-274](../backend/graphproxy/graphproxy.go#L247-L274) |
 | 07 | `graphproxy-ReadProxy-ServeHTTP` | [backend/graphproxy/readonly.go:118-159](../backend/graphproxy/readonly.go#L118-L159) |
 | 07 | `ontologyagent-AskingQuery` | [backend/ontologyagent/asking.go:51-62](../backend/ontologyagent/asking.go#L51-L62) |
+| 07 | `graphworker-fitsChangeFile` | [backend/workers/foundry-graph-worker/changes.go:47-75](../backend/workers/foundry-graph-worker/changes.go#L47-L75) |
+| 07 | `graphworker-renewLease` | [backend/workers/foundry-graph-worker/task.go:357-402](../backend/workers/foundry-graph-worker/task.go#L357-L402) |
 | 08 | `graphworker-decisions` | [backend/workers/foundry-graph-worker/decisions.go:54-178](../backend/workers/foundry-graph-worker/decisions.go#L54-L178) |
 | 08 | `heal-Finding-Next` | [backend/store/model/foundry_heal.go:96-121](../backend/store/model/foundry_heal.go#L96-L121) |
 | 08 | `heal-audit` | [backend/workers/foundry-heal-worker/run.go:192-278](../backend/workers/foundry-heal-worker/run.go#L192-L278) |
@@ -172,3 +168,7 @@ Generator.Run (Turn + needs_input) → LoadRefusal → GraphWorker (fitsChangeFi
 | 11 | `api-insightTotals` | [backend/api/workflow_insights.go:191-254](../backend/api/workflow_insights.go#L191-L254) |
 | 11 | `probe-probe` | [backend/workers/foundry-ask-worker/probe.go:126-205](../backend/workers/foundry-ask-worker/probe.go#L126-L205) |
 | 11 | `revise-run` | [backend/workers/foundry-ontology-worker/revise.go:51-180](../backend/workers/foundry-ontology-worker/revise.go#L51-L180) |
+| 11 | `foundry-main` | [backend/cmd/foundry/main.go:27-54](../backend/cmd/foundry/main.go#L27-L54) |
+| 11 | `foundry-run` | [backend/cmd/foundry/run.go:102-162](../backend/cmd/foundry/run.go#L102-L162) |
+| 11 | `foundry-openDB` | [backend/cmd/foundry/run.go:182-215](../backend/cmd/foundry/run.go#L182-L215) |
+| 11 | `foundry-serve` | [backend/cmd/foundry/run.go:390-430](../backend/cmd/foundry/run.go#L390-L430) |

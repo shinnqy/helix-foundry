@@ -1,19 +1,17 @@
-# 第 5 章：Ontology 建模全解（实体、属性、关系、规则、映射与不可变版本）
+# 第 5 章：持久化状态机、增量同步决策与 Ontology 建模全解
 
-**上一章留下的问题**：现在数据库表已经变成 S3 里的 `.jsonl.gz` 快照，CSV/PDF/MDX 文档也完成了安全解析。但它们依然是“物理孤岛”：
-- `accounts` 表里客户叫 `name`、主键叫 `account_id`；`product_usage` 表的主键是 `(account_id, month)` 复合键；
-- `subscriptions` 表里 `plan` 只是个字符串 `"Enterprise"`，但合同里也会提到它，业务上它是一个共享实体 `Plan`；
-- 电话纪要里写着数据库里根本没有的 `Commitment`（客户承诺）与 `Conversation`（沟通记录）；
-- 什么叫“即将续约（`renewal_due`）”？什么算“工单关闭早于打开”的脏数据？怎么确保业务定义与物理表解耦，且版本切换时不互相覆盖？
+**上一章留下的问题**：数据连接器、快照差分和文档解析都已经就绪，但它们还缺两块关键拼图：
+1. **持久化状态与异步调度**：多台 Worker 并发认领同步/文档/建图任务时，不引入 Kafka/RabbitMQ 怎么做到不重跑、不死锁、不丢任务？同步编排器每次到底怎么决定走增量（`changes`）还是退回全量（`full`）？
+2. **统一语义建模（Ontology）**：原始表和文档依然是“物理孤岛”——`accounts` 靠 `account_id`、`product_usage` 靠 `(account_id, month)`、`Plan` 和 `Commitment` 没有主键只靠名称识别；什么叫“即将续约（`renewal_due`）”？怎么确保业务定义与物理表解耦，且版本切换与回滚不互相覆盖？
 
-**本章的做法**：先彻底讲清本项目 `agent_bundle` 中 `ontology.toml` 与 `mappings.toml` 的完整语义规范（结合真实 Acme Corp 示例 `backend/sample/acme.json`），再亲手实现后端关于**本体解析校验、名称归一化、源标识哈希、文档抽取路由解析与乐观锁版本发布**的 **6 个核心生产函数**。
+**本章的做法**：随着 `document` 包在第 4 章就位，本章正式引入 **`store`（含 MySQL 迁移）、`syncer` 和 `ontology`** 包，先补齐**泛型 MySQL 租约队列 `claimLease`** 与**增量/全量决策 `syncer.readMode`**，再彻底拆解 `ontology.toml` / `mappings.toml` 的完整语义规范，并亲手实现**本体解析校验、名称归一化与乐观锁版本发布**（共 **6 个核心生产函数**）。
 
 ```text
 先看哪一层要改（第 5 章 6 个手写单元）：
+backend/store/store.go                           → claimLease[T]                   MySQL FOR UPDATE SKIP LOCKED 泛型租约认领引擎
+backend/syncer/syncer.go                         → (*Syncer).readMode              增量/全量 6 条件自动决策 + 定期对账 + 主键漂移退全量
 backend/ontology/ontology.go                     → Parse / Validate                严格解析（禁用未知字段）与全图引用校验
 backend/store/model/foundry_review_decisions.go  → FoundryNormName                 三端逐字符一致的实体名归一化算法
-backend/ontologyagent/ask.go                     → TableSourceID                   跨连接器防碰撞的稳定源标识 src_<16hex>
-backend/ontologyagent/routes.go                  → ParseDocumentRoutes             解析 mappings.toml 中 [extractions.*] 文档集范围
 backend/store/ontology_versions.go               → SetCurrentOntologyVersion       空安全等号 <=> CAS 发布/回滚 + 裁剪不兼容决策
 ```
 
@@ -21,10 +19,10 @@ backend/store/ontology_versions.go               → SetCurrentOntologyVersion  
 
 | | |
 | --- | --- |
-| **要解决什么** | 把“业务概念世界（实体/属性/关系/Datalog 规则与约束）”与“物理数据绑定（表映射/文档抽取路由）”彻底分层，并实现可校验、不可变、可回滚的版本管理 |
-| **要实现什么** | `ontology-Parse`、`ontology-Validate`、`model-FoundryNormName`、`ontologyagent-TableSourceID`、`ontologyagent-ParseDocumentRoutes`、`store-SetCurrentOntologyVersion`（6 个生产函数） |
-| **要调用什么** | `json.Decoder.DisallowUnknownFields`、`golang.org/x/text/unicode/norm`（NFKC/NFC）、`BurntSushi/toml`、MySQL `<=>` CAS |
-| **为什么这样做** | 把“是什么”留在 `ontology.toml`、把“从哪来”留在 `mappings.toml`，才能同时支持多源融合、实时 Datalog 求值、文档白名单写权隔离与受限成员按源权限裁剪 |
+| **要解决什么** | 落地 MySQL 租约队列底座与增量同步模式决策，并把“业务概念世界（实体/属性/关系/Datalog 规则与约束）”与“物理数据绑定”彻底分层、实现不可变可回滚版本管理 |
+| **要实现什么** | `store-claimLease`、`syncer-readMode`、`ontology-Parse`、`ontology-Validate`、`model-FoundryNormName`、`store-SetCurrentOntologyVersion`（6 个生产函数） |
+| **要调用什么** | MySQL `FOR UPDATE SKIP LOCKED`、`<=>` CAS、`json.Decoder.DisallowUnknownFields`、`golang.org/x/text/unicode/norm`（NFKC/NFC） |
+| **为什么这样做** | 用 MySQL 8 的 `active_key` + `FOR UPDATE SKIP LOCKED` 统一驱动全站异步任务；把“是什么”留在 `ontology.toml`、把“从哪来”留在 `mappings.toml`，才能同时支持多源融合、实时 Datalog 求值与受限成员按源权限裁剪 |
 
 ## 5.1 准备本章工作区
 
@@ -33,7 +31,109 @@ python3 "$UPSTREAM/guide/tools/steps.py" support 05 "$LEARN"
 python3 "$UPSTREAM/guide/tools/steps.py" files 05 | grep "^edit"
 ```
 
-## 5.2 先吃透语义设计：`ontology.toml` 与 `mappings.toml` 全解
+## 5.2 手写单元 1–2：MySQL 租约队列底座与同步模式决策
+
+### 1. 全项目共享的泛型租约认领引擎：`claimLease[T]`（`store/store.go`）
+
+无论是连接器同步（`connector_syncs`）、文档读取（`foundry_document_reads`）、本体生成（`foundry_ontology_generations`）、图谱加载（`foundry_load_jobs`）还是问答（`foundry_questions`），全都复用 `backend/store/store.go` 里这一个 39 行的泛型函数 **`claimLease[T]`**！
+
+同时记住配合它的表设计绝招：队列里有一个可空列 **`active_key TINYINT`**（活跃时 `1`，终态置 `NULL`），配合 `UNIQUE (resource_id, active_key)`——因为 SQL 里 `NULL != NULL`，MySQL 在数据库原子层面保证**同一资源同一时刻至多 1 条活跃任务**，而历史已完成任务可以有无限条！
+
+在 `backend/store/store.go` 中实现 `claimLease`：
+
+<!-- implement: store-claimLease -->
+
+```go
+func claimLease[T any](ctx context.Context, root *sql.DB, what, table, workerID string, lease time.Duration,
+	pick func(*sql.Tx) (T, string, error), claimed func(tx *sql.Tx, row T, now, leaseUntil time.Time) error) (_ T, err error) {
+	var none T
+	if root == nil {
+		return none, fmt.Errorf("%s claim requires a root database connection", what)
+	}
+	tx, err := root.BeginTx(ctx, nil)
+	if err != nil {
+		return none, fmt.Errorf("begin %s claim: %w", what, err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	row, id, err := pick(tx)
+	if err == ErrNotFound {
+		_ = tx.Rollback()
+		return none, nil
+	}
+	if err != nil {
+		return none, fmt.Errorf("select %s claim: %w", what, err)
+	}
+	now := time.Now().UTC()
+	leaseUntil := now.Add(lease)
+	if _, err = tx.ExecContext(ctx, `
+UPDATE `+table+`
+SET status='running', attempts=attempts+1, lease_owner=?, lease_until=?, started_at=COALESCE(started_at, NOW(6))
+WHERE id=?`, workerID, leaseUntil, id); err != nil {
+		return none, fmt.Errorf("claim %s: %w", what, err)
+	}
+	if err = claimed(tx, row, now, leaseUntil); err != nil {
+		return none, err
+	}
+	if err = tx.Commit(); err != nil {
+		return none, fmt.Errorf("commit %s claim: %w", what, err)
+	}
+	return row, nil
+}
+```
+
+**逐行看 `claimLease`：**
+- **`pick(tx)` 使用 `FOR UPDATE SKIP LOCKED`**：多台机器上的 Worker 并发抢任务时，已被别的事务锁住的候选行直接跳过，零等待、绝不双跑；队列为空时返回 `ErrNotFound`，`claimLease` 安静回滚并返回 `(zero, nil)`。
+- **`attempts = attempts + 1` 写在认领时而不是失败时**：防“有毒任务崩溃循环（Crash Loop）”！如果某份损坏文件每次跑到一半都把 Worker OOM 杀掉，根本来不及写失败日志；认领时递增 `attempts`，下次认领看到 `attempts > MaxAttempts` 就能直接识别出连续崩溃并永久标失败！
+- **`COALESCE(started_at, NOW(6))`**：只在首次开始时记下时间，重试后保留最早开始时刻，方便精准统计 Wall Time。
+- **`claimed` 回调在同一个事务内执行**：允许调用方在释放行锁前顺手补充读关联数据，并把内存里的 `row.LeaseOwner`/`row.LeaseUntil` 与刚写入的值同步。
+
+### 2. 同步编排大脑：增量还是全量？（`syncer/syncer.go`）
+
+接着在 `backend/syncer/syncer.go` 实现 `readMode`——它在每次同步开头把 6 个条件全部核验一遍，只要有一条不满足就安全退回全量读取：
+
+<!-- implement: syncer-readMode -->
+
+```go
+func (s *Syncer) readMode(sync *model.ConnectorSync, c *model.Connector, plan *foundryplan.Plan, tables []connector.Table,
+	previous map[string]*model.ConnectorTable, followed map[string]bool, pushed bool) model.ConnectorSyncMode {
+	if sync.Mode == model.ConnectorSyncFull || c.ChangeCursor == nil || plan.Sync.ReconcileEvery <= 0 && !pushed {
+		return model.ConnectorSyncFull
+	}
+	anyFollowed := false
+	for _, t := range tables {
+		p := previous[t.Name]
+		if p == nil || p.ContentDigest == nil {
+			return model.ConnectorSyncFull
+		}
+		if followed[t.Name] {
+			anyFollowed = true
+			if !pushed && (p.ReconciledAt == nil || !s.now().Before(p.ReconciledAt.Add(plan.Sync.ReconcileEvery))) {
+				return model.ConnectorSyncFull
+			}
+			if len(t.PrimaryKey) > 0 && !slices.Equal(t.PrimaryKey, prevKey(p)) {
+				return model.ConnectorSyncFull
+			}
+		}
+	}
+	if !anyFollowed {
+		return model.ConnectorSyncFull
+	}
+	return model.ConnectorSyncChanges
+}
+```
+
+**逐行看 `readMode()` 的 6 道保险：**
+1. 手动强制全量、首次无 `ChangeCursor`、或非推送源未配定期对账周期 → 走 `full`。
+2. 任意一张选中的表还没同步过或没有 `ContentDigest` → 走 `full`。
+3. 超过定期全量对账间隔 `ReconcileEvery`（推送事件源 `pushed` 除外）→ 走 `full`，定期兜底捕获上游游标漏掉的硬删除或静默修改！
+4. **`!slices.Equal(t.PrimaryKey, prevKey(p))`**：一旦上游 DDL 改了表的主键列（Schema Drift），立刻自动降级 `full`，防止拿错主键把增量合并乱！
+5. 没有任何表被跟踪（`!anyFollowed`）→ 走 `full`。
+
+## 5.3 先吃透语义设计：`ontology.toml` 与 `mappings.toml` 全解
 
 Foundry 支持两种本体版本格式：早期手写 JSON 格式 `foundry_v1`（见 5.3 节，仅用于手工校验、不可加载到图库）和真正驱动知识图谱构建、规则推理与问答的 **`agent_bundle`**（包含 `ontology_toml`、`mappings_toml`、`draft` 理由与证据卡片、`questions` 和 `rules` 评估计数）。
 
@@ -125,7 +225,7 @@ props = ["due_on", "amount_usd"]
 
 ---
 
-## 5.3 手写单元 1–2：严格解析与全图引用校验（`ontology/ontology.go`）
+## 5.4 手写单元 3–4：严格解析与全图引用校验（`ontology/ontology.go`）
 
 在 `backend/ontology/ontology.go` 中实现 `Parse` 和 `Validate`——它展示了如何把一份本体 JSON 的全部结构、表列引用、关系端点、规则实体和约束参数一次性检查到位，且把错误信息收集齐（最多 20 条）一次性反馈给用户，而不是改一个错再报下一个错：
 
@@ -251,7 +351,7 @@ func Validate(d Definition, tables []Table) error {
 - **`len(cols) == 0 || slices.Contains(cols, name)`**：一张刚同步的空表还没有推断出列名，此时允许引用任意列名，避免空表阻断本体保存。
 - **`v.field(...)` 同时接受 `e.PrimaryKey` 或 `e.Properties`**：关系端点常常直接指向主键列，作者无需把主键在 `properties` 里再抄一遍。
 
-## 5.4 手写单元 3：三端逐字符一致的实体名归一化（`FoundryNormName`）
+## 5.5 手写单元 5：三端逐字符一致的实体名归一化（`FoundryNormName`）
 
 Named 实体（`Plan`、`Commitment`）和 `<prop>__nn` 名称索引在 Rust Agent、Go 后端（审核消歧/验证）与 TypeScript 前端（搜索/探索）三处都要算出**完全一致的规范名**。
 
@@ -301,63 +401,6 @@ func FoundryNormName(name string) string {
   - `run >= 2` 且后跟字母数字 → 保留 **`Node.js`**、**`example.com`** 词间点；
   - 单字母缩写（如 `U.S.` 或 `J.R.` 的 `run == 1`）和英文句末句号 → 折叠为空格！
 
-## 5.5 手写单元 4–5：稳定源标识与文档抽取路由解析
-
-在 `backend/ontologyagent/ask.go` 实现 `TableSourceID`，在 `backend/ontologyagent/routes.go` 实现 `ParseDocumentRoutes`：
-
-<!-- implement: ontologyagent-TableSourceID -->
-
-```go
-func TableSourceID(connectorID, table string) string {
-	sum := sha256.Sum256([]byte(connectorID + "\x00" + table))
-	return "src_" + hex.EncodeToString(sum[:8])
-}
-```
-
-<!-- implement: ontologyagent-ParseDocumentRoutes -->
-
-```go
-func ParseDocumentRoutes(mappingsTOML string) (DocumentRoutes, error) {
-	var mappings map[string]any
-	if _, err := toml.Decode(mappingsTOML, &mappings); err != nil {
-		return DocumentRoutes{}, fmt.Errorf("read mappings: %w", err)
-	}
-	routes := DocumentRoutes{sets: map[string]bool{}}
-	extractions, ok := mappings["extractions"].(map[string]any)
-	if !ok && mappings["extractions"] != nil {
-		return DocumentRoutes{}, fmt.Errorf("extractions must be a table of routes")
-	}
-	for name, value := range extractions {
-		route, ok := value.(map[string]any)
-		if !ok {
-			return DocumentRoutes{}, fmt.Errorf("extractions.%s must be a table", name)
-		}
-		switch documents := route["documents"].(type) {
-		case string:
-			if documents != AllDocuments {
-				return DocumentRoutes{}, fmt.Errorf("extractions.%s.documents is %q, not %q or a list of set ids", name, documents, AllDocuments)
-			}
-			routes.all = true
-		case []any:
-			for _, set := range documents {
-				id, ok := set.(string)
-				if !ok {
-					return DocumentRoutes{}, fmt.Errorf("extractions.%s.documents lists %v, not a set id", name, set)
-				}
-				routes.sets[id] = true
-			}
-		default:
-			return DocumentRoutes{}, fmt.Errorf("extractions.%s.documents must be %q or a list of set ids", name, AllDocuments)
-		}
-	}
-	return routes, nil
-}
-```
-
-**逐行看：**
-- **`connectorID + "\x00" + table`**：用 `\x00`（NUL 字节）分隔防止拼接歧义（`"ab"+"c"` 与 `"a"+"bc"` 绝不碰撞），取前 8 字节哈希拼出 `src_<16位十六进制>`，多个 Postgres 同名表永远不冲突。
-- **`ParseDocumentRoutes`**：严格区分 `documents = "all"` 和 `documents = ["set_1", ...]`，任何其他字符串或非字符串元素立刻报错，后端据此判断一个文档集里的文件是否属于该版本的抽取范围。
-
 ## 5.6 手写单元 6：乐观锁 CAS 版本发布与回滚（`store/ontology_versions.go`）
 
 本体版本永远不可变（每次新建递增 `version`）。切换当前版本或回滚到老版本时，必须防并发覆盖，并在**同一事务内**清理与新版本不再兼容的旧审核决策！
@@ -387,7 +430,7 @@ WHERE id=? AND deleted_at IS NULL AND current_version_id <=> ?`, versionID, onto
 ```
 
 **逐行看 `SetCurrentOntologyVersion`：**
-- **`current_version_id <=> ?`**：MySQL 空安全等号！第一次发布时 `current_version_id` 是 `NULL`，普通 `= NULL` 永远为假，`<=>` 让“从无到 v1”和“从 v1 切到 v2”统一走一条 CAS SQL；配合第 2 章开的 `ClientFoundRows = true`，未命中即返回 `ErrConflict`（乐观锁冲突）。
+- **`current_version_id <=> ?`**：MySQL 空安全等号！第一次发布时 `current_version_id` 是 `NULL`，普通 `= NULL` 永远为假，`<=>` 让“从无到 v1”和“从 v1 切到 v2”统一走一条 CAS SQL；配合第 11 章 `openDB` 打开的 `ClientFoundRows = true`，未命中即返回 `ErrConflict`（乐观锁冲突）。
 - **同事务调用 `pruneFoundryReviewDecisions`**：如果 v2 删掉了某个属性或实体类型，残留在表里的对应审核决策如果留到加载阶段会导致冲突；发布瞬间原子裁剪，保持全局一致。
 
 ## 5.7 本章验收
@@ -396,10 +439,10 @@ WHERE id=? AND deleted_at IS NULL AND current_version_id <=> ?`, versionID, onto
 cd "$LEARN/backend"
 go build ./...
 go test ./ontology/... ./store/model -run 'TestFoundryNormName|TestFoundryReviewDecision'
-go test ./ontologyagent -run 'TestTableSourceID|TestParseDocumentRoutes'
+go test ./syncer/... -run 'TestReadMode|TestSyncer'
 python3 "$UPSTREAM/guide/tools/steps.py" check 05 "$LEARN"
 ```
 
 所有单测通过且 `steps.py check 05 "$LEARN"` 匹配！
 
-**新的症状出现了**：现在我们彻底掌握了 `ontology.toml` 与 `mappings.toml` 的结构、校验、归一化和版本发布，但真实企业有几十张表和上百份文档，怎么让 **Ontology Agent** 自动起草多轮草案、自动执行三阶段 `Ingest` / 增量 `Diff Reload` / `$0` 制品重放 `Extract`，同时绝不把模型密钥写进日志、绝不让失去租约的旧 Worker 继续往图库写？第 6 章，我们进入 **Ontology Agent 协同流水线**！
+**新的症状出现了**：现在我们彻底掌握了 MySQL 租约队列、同步模式决策与 `ontology.toml` / `mappings.toml` 的结构、校验、归一化和版本发布，但真实企业有几十张表和上百份文档，怎么让 **Ontology Agent** 自动起草多轮草案、生成稳定源标识与文档抽取路由，同时绝不把模型密钥写进日志？第 6 章，我们引入 `ontologyagent`、`ontologygen`、`ai` 与契约目录 `contract/`，进入 **Ontology Agent 建模与映射流水线**！

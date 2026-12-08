@@ -1,31 +1,36 @@
-# 第 11 章：怎么评测——六层生产级评测与质量门禁体系
+# 第 11 章：六层生产级评测体系与完整单进程后端总装
 
-**上一章留下的问题**：数据接进来了、本体建好了、图谱写进 HelixDB 了、外部 Agent 和看板也能召回了。但没有评测体系的 AI + 知识图谱平台等于蒙眼狂奔：
-1. 外部客服 Agent 或自动化工作流调用我们的图谱跑完一个用例（Use Case）后，怎么自动逐句核验它最终回答里哪些断言有图谱支撑、哪些自相矛盾、本体缺了什么类型或关系？
-2. 怎么把过去 30–90 天成百上千次运行聚合成老板一眼能看懂的 **5 阶段价值漏斗（Started → Finished → Used → Assessed → Helped）** 与缺口分布？
-3. 业务同学想手工修改一条 Datalog 规则，怎么在不改动生产图谱的前提下，直接挂着线上当前 Load 实测新规则并输出 `EvidenceCard`？
-4. 用户在设置里接入自部署的 Ollama、vLLM 或企业 OpenAI 兼容网关，怎么提前活体探测 5 个模型角色的工具调用、JSON Schema 严格度和 Ollama 模型 Digest 漂移？
+**上一章留下的问题**：数据接进来了、本体建好了、图谱写进 HelixDB 了、外部 Agent 和看板也能召回了。最后还差两步，整个后端才算真正功德圆满：
+1. **怎么科学评测与质量门禁**：外部 Agent 或自动化跑完用例怎么自动核验断言与本体缺口？怎么聚合 5 阶段价值漏斗？业务同学改了一条 Datalog 规则怎么不碰生产图谱就实景干跑？怎么提前活体探测外部模型的 5 个角色？
+2. **怎么把全部子系统总装成生产单进程**：第 2 章我们只写了一个 90 行的最小 Walking Skeleton `cmd/foundry/main.go`。现在 8 个后台 Worker、`api`、`services/foundry-read` 和 `local/directory` 已经全部就位，如何把它们总装进真正带 `init-secrets`、MySQL `ClientFoundRows` 连接池、自动迁移、AI 探测和**逆序优雅停机**的生产 `cmd/foundry` 二进制？
 
 > **先坦诚交代边界**：本仓库（`helix-foundry`）内部**没有**存放离线黄金问答评测集，Rust `ontology-agent` 引擎源码也位于独立仓库。本项目把评测直接做进了生产控制面、契约层和审核队列里，形成了 **6 层生产级评测与质量门禁体系**。
 
-**本章的做法**：亲手实现其中最核心的 **4 个后端评测生产函数**（LLM-as-a-Judge 裁判执行、5 阶段价值漏斗聚合、5 角色模型活体探针、实景图 `ReviseEval` 评估），并完整梳理前端审核队列 1/10 分层随机抽样 + 5% 双盲复核（服务端核验函数 `foundryFactQuote` 已在第 9 章实现）、三臂噪声标定门禁 `Check`（`contract/ontology_agent/check_result.json`）以及双向契约回归测试。
+**本章的做法**：`steps.py support 11` 引入最后 81 个后端文件（`foundry-ontology-worker`、其余后台 Worker、`local/` 编排以及真正的 `cmd/foundry/*`，并**自动把第 2 章的最小 `main.go` 升级为待填回的真实 `cmd/foundry/main.go`**）。本章分两部分亲手完成最后 **8 个核心生产函数**：前半段实现 4 个评测核心函数，后半段亲手总装真正的 `cmd/foundry`（`main`、`run`、`openDB`、`serve`）！
 
 ```text
-先看哪一层要改（第 11 章 4 个手写单元）：
-backend/workers/foundry-ask-worker/assess.go   → (*assessor).attempt   LLM-as-a-Judge 用例评估（0 调用短路 + 月度预算 + Assess RPC）
-backend/api/workflow_insights.go               → insightTotals         聚合 5 阶段价值漏斗、五级 Verdict、断言支撑与缺口分布
-backend/workers/foundry-ask-worker/probe.go    → (*prober).probe       5 角色能力活体探针 + Founder 独立工具链检查
-backend/workers/foundry-ontology-worker/revise.go → (*reviser).run     挂载当前 Load 只读代理干跑 Datalog 规则并生成 EvidenceCard
+先看哪一层要改（第 11 章 8 个手写单元）：
+【第一部分：生产级评测与质量门禁（4 个）】
+backend/workers/foundry-ask-worker/assess.go      → (*assessor).attempt   LLM-as-a-Judge 用例评估（0 调用短路 + 月度预算 + Assess RPC）
+backend/api/workflow_insights.go                  → insightTotals         聚合 5 阶段价值漏斗、五级 Verdict、断言支撑与缺口分布
+backend/workers/foundry-ask-worker/probe.go       → (*prober).probe       5 角色能力活体探针 + Founder 独立工具链检查
+backend/workers/foundry-ontology-worker/revise.go → (*reviser).run        挂载当前 Load 只读代理干跑 Datalog 规则并生成 EvidenceCard
+
+【第二部分：完整单进程总装（4 个，升级第 2 章最小骨架）】
+backend/cmd/foundry/main.go                       → main                  CLI 双模式分发：离线 init-secrets vs 启动服务
+backend/cmd/foundry/run.go                        → run                   迁移、建默认工作区/桶、探测 AI、装配前端与 8 个 Worker
+                                                  → openDB                MySQL 连接池与三项关键驱动开关（ClientFoundRows）
+                                                  → serve                 errgroup 并发启动、就绪探针、逆序优雅停机
 ```
 
 ## 本章任务卡
 
 | | |
 | --- | --- |
-| **要解决什么** | 在真实生产环境持续量化“用例召回价值、抽取无偏精度、本体修改收益、自愈噪声底噪与模型能力基线” |
-| **要实现什么** | `assess-attempt`、`api-insightTotals`、`probe-probe`、`revise-run`（4 个生产函数） |
-| **要调用什么** | `Agent.Assess`、`Agent.Probe`、`Agent.Revise`、`llm.CheckTools`、`graphproxy.ReadProxy`、JSON Schema 双向校验 |
-| **为什么这样做** | 把评测从“上线前偶尔跑一次的离线脚本”升级为内嵌在每次用例运行、每次审核、每次本体修订和每次模型切换里的自动化门禁 |
+| **要解决什么** | 持续量化“用例召回价值、抽取无偏精度、本体修改收益、自愈底噪与模型能力基线”，并把第 2～11 章的全部后端子系统总装为完整的单进程生产二进制 |
+| **要实现什么** | `assess-attempt`、`api-insightTotals`、`probe-probe`、`revise-run` + `foundry-main`、`foundry-run`、`foundry-openDB`、`foundry-serve`（共 8 个生产函数） |
+| **要调用什么** | `Agent.Assess`/`Probe`/`Revise`、`llm.CheckTools`、`graphproxy.ReadProxy`、`gomysql.ParseDSN`（`ClientFoundRows`）、`errgroup.WithContext` |
+| **为什么这样做** | 把评测内嵌进每次用例运行、本体修订和模型切换；所有底层包与 Worker 全部就绪后再写 `cmd/foundry` 总装，每一步都严格遵守 Go 包依赖，告别第 2 章“一上来就面对 700 个文件”的认知过载 |
 
 ## 11.1 准备本章工作区
 
@@ -33,6 +38,8 @@ backend/workers/foundry-ontology-worker/revise.go → (*reviser).run     挂载�
 python3 "$UPSTREAM/guide/tools/steps.py" support 11 "$LEARN"
 python3 "$UPSTREAM/guide/tools/steps.py" files 11 | grep "^edit"
 ```
+
+> **注意**：只要你第 2 章的 `backend/cmd/foundry/main.go` 保持着最小骨架原样，`support 11` 会自动把它替换成真实上游的挖空版 `main.go`；如果你之前自己改过该文件，先删除旧的 `backend/cmd/foundry/main.go` 再执行 `support 11` 即可。
 
 ## 11.2 第一层：生产态 LLM-as-a-Judge 用例评估（`assess.go` + `workflow_insights.go`）
 
@@ -455,7 +462,227 @@ func (r *reviser) run(ctx context.Context, gen *model.OntologyGeneration) (revis
 3. **第六层：跨语言契约双向校验与全栈真机回归**：
    - 11 份 JSON Schema 锁死在 `contract/ontology_agent/`（`4.26.0`），前端用 Ajv 2020-12（`tests/unit/agent-contract.test.ts`）、Go 后端用 `google/jsonschema-go`（`backend/ontologyagent/contracttest/`）双向校验，另有 `tests/stack/run.sh` 真实 Docker 全栈与 `agent-host/test/real-{claude,codex}.test.ts` 真实 CLI 沙箱对抗测试。
 
-## 11.6 本章验收
+## 11.6 完整后端单进程总装：`cmd/foundry`（升级第 2 章最小骨架）
+
+至此，后端全部数据接入、文档管道、MySQL 状态机、Ontology Agent、HelixDB 代理、数据治理、图探索、业务召回和评测子系统都已经写实。现在把第 2 章那份 90 行的最小骨架，正式升级为真正的单进程总装二进制 **`cmd/foundry`**！
+
+### 1. 命令行双模式入口（`cmd/foundry/main.go`）
+
+`foundry` 单机二进制承担两个职责：
+1. 容器编排首步执行的离线命令 `foundry init-secrets`（无网络、原子一次性写出 `site-token`/`s3-secret`/`mysql-password`/`connector-key`，绝不覆盖已有密钥）；
+2. 默认主模式 `foundry --config foundry.yaml`，加载分层配置并启动整个服务。
+
+把 `backend/cmd/foundry/main.go` 里的 `main` 替换为：
+
+<!-- implement: foundry-main -->
+
+```go
+func main() {
+	flags := flag.NewFlagSet("foundry", flag.ContinueOnError)
+	path := flags.String("config", "", "path to the configuration YAML")
+	if err := flags.Parse(os.Args[1:]); err != nil {
+		os.Exit(2)
+	}
+	if args := flags.Args(); len(args) > 0 {
+		if args[0] != "init-secrets" {
+			fmt.Fprintf(os.Stderr, "foundry: unknown command %q\n", args[0])
+			os.Exit(2)
+		}
+		logger := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("command", "init-secrets")
+		if err := runInitSecrets(args[1:], os.Getenv, logger); err != nil {
+			fmt.Fprintln(os.Stderr, "init-secrets:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	cfg, err := load(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		os.Exit(1)
+	}
+	if err := run(context.Background(), cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "fatal:", err)
+		os.Exit(1)
+	}
+}
+```
+
+**逐行看 `main()`：**
+- `init-secrets` 故意在 `load(*path)` **之前**拦截执行：因为 `init-secrets` 运行在 `network_mode: none` 的初始化容器里，此时既没有配置文件也没有 MySQL 密码，必须完全离线运行。
+
+### 2. 主启动编排 `run`、MySQL 连接池 `openDB` 与逆序停机 `serve`（`cmd/foundry/run.go`）
+
+打开 `backend/cmd/foundry/run.go`，先实现 `run`——按严格依赖顺序完成“连库 → 迁移 → 初始化种子 → 建桶 → 探测 AI → 装配前端与全部 Worker → 监听健康端口 → 托管运行”：
+
+<!-- implement: foundry-run -->
+
+```go
+func run(parent context.Context, cfg *Config) error {
+	ctx, stop := signal.NotifyContext(parent, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	logger := log.New(cfg.Log.Format, cfg.Log.Level)
+	// Code that logs with no logger of its own, such as each call's
+	// grpc.unary line, logs in the same format and level.
+	slog.SetDefault(logger)
+	ctx = log.Into(ctx, logger)
+	fcfg := cfg.foundry()
+
+	db, err := openDB(ctx, cfg.DB.DSN)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	logger.Info("running db migrations")
+	if err := local.Migrate(ctx, db); err != nil {
+		return err
+	}
+	dir := directory.NewStore(db)
+	if err := dir.SeedOwner(ctx); err != nil {
+		return err
+	}
+	directorySvc := directory.NewService(dir, cfg.Local.HelixURL, helixgateway.NewHTTPClient(directory.QueryTimeout))
+	switch seeded, err := directorySvc.SeedWorkspace(ctx); {
+	case err != nil:
+		return err
+	case seeded != nil:
+		logger.Info("created the owner's first workspace", "workspace", seeded.GetId(), "name", seeded.GetDisplayName())
+	}
+	awsCfg := local.AWSConfig(cfg.AWS.Region, cfg.Local.S3)
+	if err := local.CreateBucket(ctx, s3.NewFromConfig(awsCfg), fcfg.Foundry.Sync.DataBucket); err != nil {
+		return err
+	}
+	detector, err := newDetector(fcfg, logger, os.Getenv)
+	if err != nil {
+		return err
+	}
+	if detector != nil {
+		detector.Detect(ctx)
+	}
+
+	st := store.NewMySQL(db, local.Workspaces{})
+	probes := newProbes(db.PingContext, logger)
+	f, err := newFront(ctx, cfg, logger, probes, directorySvc, dir, st, awsCfg, detector)
+	if err != nil {
+		return err
+	}
+	dbs := local.Databases{Directory: dir, HelixURL: cfg.Local.HelixURL}
+	parts, err := buildWorkers(fcfg, logger, probes, st, awsCfg, dbs, f.sessions)
+	if err != nil {
+		_ = f.Stop(ctx)
+		return err
+	}
+	healthLn, err := net.Listen("tcp", cfg.Local.Listen.Health)
+	if err != nil {
+		_ = f.Stop(ctx)
+		return fmt.Errorf("health listen %s: %w", cfg.Local.Listen.Health, err)
+	}
+	return serve(ctx, logger, probes, healthLn, append([]component{f}, parts...))
+}
+```
+
+**逐行看 `run()`：**
+- **`local.Migrate` 顺序**：先执行单机目录的迁移（`local/directory/migrations`），再执行 Foundry 业务表迁移（`store/migrations`），这样托管版和单机版共用一套 `store/`。
+- **`append([]component{f}, parts...)`**：故意把对外前端 `f` 放在切片**索引 0**，后面依次是 `foundry-read` 和各个 Worker——紧接着在 `serve()` 里逆序关闭时，Worker 就会先停、前端最后停！
+- **失败清理**：`buildWorkers` 或 `net.Listen` 失败时主动 `_ = f.Stop(ctx)`，防止前面已经建好的前端监听器和内部 `bufconn` 泄漏。
+
+紧接着实现 `openDB`（依然在 `backend/cmd/foundry/run.go`）：
+
+<!-- implement: foundry-openDB -->
+
+```go
+func openDB(ctx context.Context, dsn string) (*sql.DB, error) {
+	mc, err := gomysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse db.dsn: %w", err)
+	}
+	// Times scan as time.Time; parameters are interpolated, so statements
+	// run on the text protocol; and an UPDATE reports the rows it matched,
+	// so a guarded write that changes nothing is not taken for a missing
+	// row.
+	mc.ParseTime, mc.InterpolateParams, mc.ClientFoundRows = true, true, true
+	connector, err := gomysql.NewConnector(mc)
+	if err != nil {
+		return nil, fmt.Errorf("configure mysql: %w", err)
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	// The database may still be starting: wait for it a while.
+	for attempt := 1; ; attempt++ {
+		pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = db.PingContext(pingCtx)
+		cancel()
+		if err == nil || attempt == 30 || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping mysql: %w", err)
+	}
+	return db, nil
+}
+```
+
+**逐行看 `openDB()`（避开一个极隐蔽的 MySQL 大坑）：**
+- **`mc.ClientFoundRows = true`**：默认情况下，MySQL 对 `UPDATE ... SET lease_until=? WHERE id=? AND lease_owner=?` 返回的是**值发生变化的行数**！如果续约在同一毫秒内重复执行，`lease_until` 值没变，MySQL 返回 `RowsAffected() == 0`——你的 Worker 就会误以为租约被抢走而把正常任务自杀掉！打开 `ClientFoundRows` 后，只要 `WHERE` 命中了该行，返回值就一定是 `1`。
+- **启动等待循环（最多 30 次 × 1 秒）**：容器编排里 MySQL 刚拉起时可能还差几秒才就绪，每次 `PingContext` 单独套 `10s` 超时，避免单次半开连接把启动永远卡死。
+
+最后实现 `serve`（`backend/cmd/foundry/run.go`），把第 2 章里单 Worker 的启停逻辑升级为完整的多组件 `errgroup` + 逆序优雅停机：
+
+<!-- implement: foundry-serve -->
+
+```go
+func serve(ctx context.Context, logger *slog.Logger, probes *probes, healthLn net.Listener, parts []component) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", probes.LivenessHandler())
+	mux.HandleFunc("/readyz", probes.ReadinessHandler())
+	mux.Handle("/metrics", promhttp.Handler())
+	healthSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		if err := healthSrv.Serve(healthLn); !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("health: %w", err)
+		}
+		return nil
+	})
+	for _, p := range parts {
+		eg.Go(func() error {
+			logger.Info("started", "part", p.Name())
+			if err := p.Start(egCtx); err != nil && !errors.Is(err, context.Canceled) {
+				return fmt.Errorf("%s: %w", p.Name(), err)
+			}
+			return nil
+		})
+	}
+	probes.markReady()
+	logger.Info("foundry ready")
+
+	<-egCtx.Done()
+	logger.Info("foundry shutdown", "reason", egCtx.Err())
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	for i := len(parts) - 1; i >= 0; i-- {
+		if err := parts[i].Stop(shutdownCtx); err != nil {
+			logger.Error("stop", "part", parts[i].Name(), "err", err)
+		}
+	}
+	_ = healthSrv.Shutdown(shutdownCtx)
+	if err := eg.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+```
+
+**逐行看 `serve()`：**
+- **健康/指标监听独立隔离**：`/healthz`、`/readyz`、`/metrics` 挂在独立的 `healthLn`（`127.0.0.1:8083`），绝不暴露在面向外部 Agent 的 `8081` 端口上。
+- **`for i := len(parts) - 1; i >= 0; i--` 逆序关闭**：先把所有后台 Worker 停干净（让在途同步/加载优雅退回队列），再停 `foundry-read`，最后停 `parts[0]` 前端！
+
+## 11.7 本章验收
 
 ```bash
 cd "$LEARN/backend"
@@ -463,7 +690,8 @@ go build ./...
 go test ./workers/foundry-ask-worker -run 'TestAssess|TestProbe'
 go test ./workers/foundry-ontology-worker -run 'TestRevise'
 go test ./api -run 'TestWorkflowInsights'
+go test ./cmd/foundry -run 'TestRun|TestConfig|TestSecrets'
 python3 "$UPSTREAM/guide/tools/steps.py" check 11 "$LEARN"
 ```
 
-至此，全部 **60 个核心后端生产函数（2,447 行真实源码）** 已经全部手写填回并通过编译与单测！下一章（第 12 章），我们用 `steps.py support 12` 直接复制复用前端与 `agent-host/`，合拢成与原项目固定提交逐字节一致的完整全栈项目，并完成最终整仓验收！
+至此，全部 **60 个核心后端生产函数（2,447 行真实源码）** 已经全部手写填回并通过编译与单测，整个 `backend/` 与原项目固定提交逐字节一致！下一章（第 12 章），我们用 `steps.py support 12` 直接复制复用前端与 `agent-host/`，合拢成与原项目固定提交逐字节一致的完整全栈项目，并完成最终整仓验收！

@@ -1,5 +1,9 @@
 # Helix Foundry: agent guide
 
+## 本地模型禁用规定
+
+本项目及所有子目录中的任何任务均禁止使用或启动任何本地模型。禁止在本机加载模型权重进行推理、调用已运行的本地模型服务，或启动本地模型进程（包括 `llama-server`）。此规则同样适用于通过脚本、工具、后台进程或容器间接使用或启动模型。
+
 The Helix Foundry site, in two builds: the hosted site, foundry.helix-db.com (branch `main`) and dev.foundry.helix-db.com (branch `dev`) on Vercel, and the local build that `local/` runs on one machine. A Next.js 16 app that serves three things:
 
 - the Foundry UI: a single-page app (react-router 7, TanStack Query), mounted client-only;

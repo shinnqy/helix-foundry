@@ -1,30 +1,33 @@
-# 第 7 章：HelixDB 接入与知识图谱落地（网关、代理围栏与图内证据模型）
+# 第 7 章：HelixDB 接入、代理围栏与图谱增量加载
 
-**上一章留下的问题**：Ontology Agent 在执行 `Ingest`、`Extract`、`Revise`、`Read`、`Ask` 时都要频繁读写 HelixDB。如果直接把 HelixDB 的地址、控制面密钥（Provisioner Key）和租户头交给跑着 LLM 的 Sidecar，会立刻出现四个致命风险：
-1. **越权串租户**：被 Prompt 注入或出 bug 的 Agent 带着密钥去改别的租户的图库；
-2. **双写脑裂**：第 6 章的 `renewLease` 硬围栏拉响后，怎么让 Sidecar 正在发往 HelixDB 的请求毫秒级全部断开？
-3. **只读口被走私写请求**：`Read` / `Ask` / `Revise` 只应允许读图，如果请求体里夹带重复 JSON 键 `{"request_type":"write","request_type":"read"}` 怎么办？
-4. **多版本隔离与证据溯源**：单机只有一个 HelixDB 实例，多个 Load 怎么互不污染？实体、关系和来源证据在图数据库里长什么样？
+**上一章留下的问题**：Ontology Agent 已经能多轮起草并通过规则准入门禁产出可加载本体，但真正执行 `Ingest`、`Extract`、`Revise`、`Read`、`Ask` 频繁读写 HelixDB 时，会立刻撞上五个致命工程问题：
+1. **越权串租户**：如果把 HelixDB 地址、控制面密钥（Provisioner Key）和租户头交给跑着 LLM 的 Sidecar，被 Prompt 注入或出 bug 的 Agent 可能去改别的租户的图库；
+2. **只读口被走私写请求**：`Read` / `Ask` / `Revise` 只应允许读图，如果请求体里夹带重复 JSON 键 `{"request_type":"write","request_type":"read"}` 怎么办？
+3. **多版本隔离与证据溯源**：单机只有一个 HelixDB 实例，多个 Load 怎么互不污染？实体、关系和来源证据在图数据库里长什么样？
+4. **极速增量刷新**：表数据只变了 3 行时，`GraphWorker` 如何精准判断能否直接喂 Delta 文件走 **Diff Reload（`ChangeFile`）**，而不是全量重导 50 万行？
+5. **双写脑裂**：`GraphWorker` 往 HelixDB 写数据时，万一 MySQL 断网导致续约超时，怎么用**本地时间硬围栏**在租约失效前强行掐断写代理？
 
-**本章的做法**：亲手实现 Foundry 接入 HelixDB 的全部核心代码——控制面客户端 `helixgateway.Query`、读写代理 `graphproxy.Proxy`（3 函数）、只读代理 `graphproxy.ReadProxy` 防重复键走私，以及 Go 侧直查 HelixDB 的 `/v2/query` JSON AST 构造函数 `AskingQuery`（共 **6 个生产函数**）。
+**本章的做法**：`steps.py support 07` 只引入图谱写入这一层所需的 39 个文件（`pkg/helixgateway`、`graphproxy`、`boost`、`enrichment`、`workers/foundry-graph-worker`）。我们亲手实现从底到顶的 **8 个核心生产函数**：控制面客户端 `helixgateway.Query`、读写代理 `graphproxy.Proxy`（3）、只读代理 `ReadProxy` 防重复键走私、Go 侧直查 HelixDB 的 `AskingQuery`，以及 `GraphWorker` 的增量准入 `fitsChangeFile` 与租约时间硬围栏 `renewLease`！
 
 ```text
-先看哪一层要改（第 7 章 6 个手写单元）：
-backend/pkg/helixgateway/helixgateway.go  → (*Client).Query           控制面直连 /v2/query，注入密钥与租户头，封顶响应 32 MiB
-backend/graphproxy/graphproxy.go          → Serve                     为单次写任务在 127.0.0.1:0 起临时代理并绑定 BaseContext
-                                          → (*Proxy).ServeHTTP        校验存活、路由、常量时间令牌与绑定重检，转发请求
-                                          → readQuery                 严格限制 X-Helix-* 头白名单与 2 MiB 请求体上限
-backend/graphproxy/readonly.go            → (*ReadProxy).ServeHTTP    强制 request_type=="read" 并重序列化防重复键走私
-backend/ontologyagent/asking.go           → AskingQuery               Go 侧直查 HelixDB /v2/query JSON AST 实战
+先看哪一层要改（第 7 章 8 个手写单元）：
+backend/pkg/helixgateway/helixgateway.go        → (*Client).Query           控制面直连 /v2/query，注入密钥与租户头，封顶响应 32 MiB
+backend/graphproxy/graphproxy.go                → Serve                     为单次写任务在 127.0.0.1:0 起临时代理并绑定 BaseContext
+                                                → (*Proxy).ServeHTTP        校验存活、路由、常量时间令牌与绑定重检，转发请求
+                                                → readQuery                 严格限制 X-Helix-* 头白名单与 2 MiB 请求体上限
+backend/graphproxy/readonly.go                  → (*ReadProxy).ServeHTTP    强制 request_type=="read" 并重序列化防重复键走私
+backend/ontologyagent/asking.go                 → AskingQuery               Go 侧直查 HelixDB /v2/query JSON AST 实战
+backend/workers/foundry-graph-worker/changes.go → fitsChangeFile            Diff Reload 增量变更文件准入判定
+backend/workers/foundry-graph-worker/task.go    → (*Task).renewLease        租约硬围栏（Lease - HelixTimeoutSecs 自动熔断写代理）
 ```
 
 ## 本章任务卡
 
 | | |
 | --- | --- |
-| **要解决什么** | 零信任隔离 Sidecar 与 HelixDB，实现“租户锁定、租约联动熔断、协议层只读强制、网关限流退避”，并落地完整的知识图谱实体/关系/来源证据模型 |
-| **要实现什么** | `helixgateway-Query`、`graphproxy-Serve`、`graphproxy-ServeHTTP`、`graphproxy-readQuery`、`graphproxy-ReadProxy-ServeHTTP`、`ontologyagent-AskingQuery`（6 个生产函数） |
-| **要调用什么** | HelixDB `POST /v2/query`、`X-Helix-Require-Writer`、`X-Helix-Await-Durable`、`subtle.ConstantTimeCompare`、`http.Server.BaseContext`、`context.AfterFunc` |
+| **要解决什么** | 零信任隔离 Sidecar 与 HelixDB（租户锁定、协议层只读强制、限流退避），落地实体/关系/来源证据图模型，并实现 `GraphWorker` 增量加载准入与租约硬围栏防双写 |
+| **要实现什么** | `helixgateway-Query`、`graphproxy`（4 函数）、`ontologyagent-AskingQuery`、`graphworker-fitsChangeFile`、`graphworker-renewLease`（8 个生产函数） |
+| **要调用什么** | HelixDB `POST /v2/query`、`subtle.ConstantTimeCompare`、`http.Server.BaseContext`、`context.AfterFunc`、`time.NewTimer` 围栏 |
 | **为什么这样做** | 整个 `backend/` Go 源码里没有手拼 HQL 文本——所有读写全部走 `/v2/query` JSON AST，经由 Go 回环代理把凭据、租户、读写权限和租约寿命牢牢锁死在控制面 |
 
 ## 7.1 准备本章工作区
@@ -180,8 +183,8 @@ func readQuery(r *http.Request, allowed []string, refuse func(int, string)) ([]b
 }
 ```
 
-**逐行看 `graphproxy.go` 如何与第 6 章的租约硬围栏无缝咬合：**
-1. **`BaseContext: func(net.Listener) context.Context { return ctx }`**：把 `http.Server` 每一个连接/请求的上下文直接派生自本次加载尝试的 `ctx`！一旦第 6 章 `renewLease` 的 `fence` 定时器拉响 `cancel()`，所有经由 `Proxy` 发往 HelixDB 的在途写请求**瞬间同时取消**！
+**逐行看 `graphproxy.go` 如何与下节 `GraphWorker` 的租约硬围栏无缝咬合：**
+1. **`BaseContext: func(net.Listener) context.Context { return ctx }`**：把 `http.Server` 每一个连接/请求的上下文直接派生自本次加载尝试的 `ctx`！一旦下节 `renewLease` 的 `fence` 定时器拉响 `cancel()`，所有经由 `Proxy` 发往 HelixDB 的在途写请求**瞬间同时取消**！
 2. **`readQuery` 拦截所有非法 `X-Helix-*` 头**：读写代理只放行 `passThrough = ["X-Helix-Require-Writer", "X-Helix-Await-Durable"]`；如果 Agent 企图自己带 `X-Helix-Tenant-ID`，直接返回 `400 Bad Request`！
 3. **`p.stillBound` 每 `RecheckEvery = 30s` 重新核验绑定**：如果用户在加载中途删除了本体或暂停了数据库，最多 30 秒内代理就会返回 `403 Forbidden` 止血；而配套的 `forwarder.forward` 会对网关准入拒绝（`429` / `503 rate_limit_unavailable`）自动做抖动指数退避重试（`250ms` → `4s`），因为被准入拒绝的请求从未执行过，安全可重试！
 
@@ -293,16 +296,130 @@ func AskingQuery(load, ty, name string) ([]byte, error) {
 1. **`nodes_where` 用 `and` 同时匹配 `foundry_load`、`$label`、`type`、`norm_name`**：直接命中 HelixDB 的等值位图交集与 `IndexLevel::NAMES` 索引，绝不全表扫图！
 2. **`count: {"literal": AskingReviewsMax}` + `value_map.properties: ["doc_id", "reason", "entity_key"]`**：`limit` 必须传字面量才能触发引擎提前终止，同时只投影需要的 3 个轻量字段，避开大体积的原文 `quote`！
 
-## 7.7 本章验收
+## 7.7 极速增量刷新 Diff Reload 准入判定：`fitsChangeFile`（`foundry-graph-worker/changes.go`）
+
+当第 3、5 章的 CDC 同步只捕获了 3 行变更时，图谱刷新（`kind = "apply"`）不必全量重导 50 万行！但什么条件下可以直接把合并后的 Delta 变更文件喂给 `Ingest`，什么条件下必须退回到全量快照差分？
+
+在 `backend/workers/foundry-graph-worker/changes.go` 实现 `fitsChangeFile`：
+
+<!-- implement: graphworker-fitsChangeFile -->
+
+```go
+func fitsChangeFile(c tableChange, batches []*model.ConnectorChangeBatch, mapped *ontologyagent.MappedTable, changed map[string]bool) bool {
+	if c.position == nil || c.table == nil || c.position.ChangeSeq >= c.pin.ChangeSeq || !c.changed() ||
+		int64(len(batches)) != c.pin.ChangeSeq-c.position.ChangeSeq || connector.WindowedTable(c.kind, c.pin.Table) {
+		return false
+	}
+	var rows int64
+	for i, b := range batches {
+		if b.Seq != c.position.ChangeSeq+int64(i)+1 || b.Kind != model.ConnectorChangesBatch || b.S3Key == nil {
+			return false
+		}
+		rows += b.Inserts + b.Updates + b.Deletes
+	}
+	if rows*2 >= c.table.RowCount {
+		return false
+	}
+	var primaryKey []string
+	if json.Unmarshal(c.table.PrimaryKey, &primaryKey) != nil || len(primaryKey) == 0 {
+		return false
+	}
+	if mapped == nil || mapped.Nested || mapped.LookedUp || len(mapped.RowKeys) == 0 {
+		return false
+	}
+	for _, key := range mapped.RowKeys {
+		if !sameColumns(key, primaryKey) {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(mapped.LooksUp, func(source string) bool { return changed[source] })
+}
+```
+
+**逐行看 `fitsChangeFile` 的 6 条铁律：**
+1. 变更序列号必须**严格连续**（`b.Seq == prev + i + 1`）且每一批都是 `changes`（没有夹杂 `replace`/`drop` 断层），也不是窗口表；
+2. 变更总行数 **`rows * 2 < c.table.RowCount`**（改动超过一半时，直接全快照比对更快）；
+3. 表必须有非空主键，且 `mappings.toml` 里每一个 `row_key` 与数据库主键列集合一致；
+4. 没有 `Nested`（父子嵌套数组）和 `LookedUp`（被其他映射查表依赖）；
+5. 它自己 `LooksUp` 引用的上游表本次也没发生变化（否则关联表变了必须整表重扫）！
+
+*(在文档抽取 `Extract` 阶段，配套文件 `foundry-graph-worker/run.go` 会在消费流时先把每个 `artifact` 事件 gzip 存进 S3，确保下次重建或重放文档时直接命中 `$0` 制品缓存！)*
+
+## 7.8 杜绝双写脑裂：租约时间硬围栏 `renewLease`（`foundry-graph-worker/task.go`）
+
+最后把 `GraphWorker` 的租约续约与刚刚写完的 `graphproxy.Proxy` 真正咬合起来——**主动时间围栏（Lease Fencing）**！
+
+如果 MySQL 发生网络分区导致续约 SQL 卡住，不能傻等 MySQL 返回 `ErrNotFound`——一旦超过 `Lease - HelixTimeoutSecs` 还没续约成功，**本地定时器 `fence` 必须主动引爆 `cancel()`**，立即通过 `BaseContext` 关闭正在服务的 `graphproxy.Proxy`，确保所有在途写请求在另一台 Worker 接管之前彻底死透！
+
+在 `backend/workers/foundry-graph-worker/task.go` 实现 `(*Task).renewLease`：
+
+<!-- implement: graphworker-renewLease -->
+
+```go
+func (t *Task) renewLease(ctx context.Context, cancel context.CancelFunc, jobID string) (stop func()) {
+	held := t.cfg.Lease - time.Duration(t.cfg.HelixTimeoutSecs)*time.Second
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(held / 3)
+		defer ticker.Stop()
+		deadline := time.Now().Add(held)
+		fence := time.NewTimer(held)
+		defer fence.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-fence.C:
+				log.From(ctx).Warn("graph job lease could lapse; stopping the attempt", "job", jobID)
+				cancel()
+				return
+			case <-ticker.C:
+				renewed := time.Now()
+				renewCtx, cancelRenew := context.WithDeadline(ctx, deadline)
+				err := t.queue.RenewFoundryGraphJobLease(renewCtx, jobID, t.workerID, t.cfg.Lease)
+				cancelRenew()
+				switch {
+				case errors.Is(err, foundrystore.ErrNotFound):
+					log.From(ctx).Warn("graph job lease lost", "job", jobID)
+					cancel()
+					return
+				case err != nil:
+					log.From(ctx).Warn("renew graph job lease failed", "job", jobID, "err", err)
+				default:
+					deadline = renewed.Add(held)
+					fence.Reset(time.Until(deadline))
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+```
+
+**逐行看 `renewLease`：**
+- **`renewed := time.Now()` 记在发起续约 RPC 之前，而不是之后！** 这是分布式租约的经典细节：租约从“请求发出去之前那一刻”起算，保守扣除网络往返延迟，绝不高估剩余有效时间！
+- **`renewCtx, cancelRenew := context.WithDeadline(ctx, deadline)`**：续约本身的超时绝不能超过 `deadline`，防止慢 SQL 把整个 `select` 卡死导致错过 `fence.C`！
+- 返回的 `stop()` 函数同步 `wg.Wait()` 等待心跳 goroutine 完全退出，避免任务结束后还有残留续约去误触数据库。
+
+## 7.9 本章验收
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
 go test ./pkg/helixgateway/... ./graphproxy/...
 go test ./ontologyagent -run 'TestAsking'
+go test ./workers/foundry-graph-worker -run 'TestFitsChangeFile|TestRenewLease|TestChange'
 python3 "$UPSTREAM/guide/tools/steps.py" check 07 "$LEARN"
 ```
 
-特别留意 `graphproxy` 的单测：它会真实演练 **JSON 重复键走私拦截**、**非法 `X-Helix-*` 头拒绝**、**429/503 限流自动退避重试**以及 **`ctx` 取消即断流**！
+特别留意 `graphproxy` 与 `foundry-graph-worker` 的单测：它们会真实演练 **JSON 重复键走私拦截**、**非法 `X-Helix-*` 头拒绝**、**429/503 限流自动退避重试**、**Diff Reload 准入**以及 **`renewLease` 超时即断流**！
 
-**新的症状出现了**：现在实体、关系、证据和待审项都已经安全落进 HelixDB 了，但真实抽取必有歧义、冲突和未声明的新关系，自动化编排怕配出死循环，受限成员只能看授权数据源。第 8 章，我们把整套**数据治理闭环**亲手写实！
+**新的症状出现了**：现在实体、关系、证据和待审项都已经安全落进 HelixDB 了，但真实抽取必有歧义、冲突和未声明的新关系，自动化编排怕配出死循环，受限成员只能看授权数据源。第 8 章，我们只新增 32 个文件，把整套**数据治理闭环**亲手写实！

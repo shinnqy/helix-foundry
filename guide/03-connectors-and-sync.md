@@ -1,30 +1,29 @@
-# 第 3 章：多源数据接入、连接器与增量同步
+# 第 3 章：多源数据接入、连接器与不可变快照
 
-**上一章留下的问题**：单机入口、数据库和 MySQL 租约底座已经就绪，但多源数据同步链路里的核心函数还是挖空桩：
+**上一章留下的问题**：最小骨架和 `tasks.Tick` 已经能跑能停，但还接不了任何外部业务数据。一旦开始接入外部数据库和 SaaS，立刻会撞上四个硬核工程问题：
 1. 用户填入的数据库密码和 API Key 怎么安全密封存库，且防止把 A 租户的密文挪到 B 租户行里解开？
 2. 用户填入恶意内网地址（如 `169.254.169.254` 或 NAT64/6to4 伪装 IPv6）搞 SSRF 和 DNS Rebinding 怎么拦住？
 3. 同步多张关联表（如 `accounts` 和 `subscriptions`）时怎么避免读出悬空外键？
-4. 怎么把数据落成 S3 不可变快照，做到“内容没变不重写、内容变了精准算出 Delta 批次”，并智能决定本次走增量（`changes`）还是全量（`full`）？
+4. 怎么把数据落成 S3 不可变快照，做到“行序变了、内容没变就不重写；内容变了精准算出 Delta 批次”？
 
-**本章的做法（代表性选材）**：`backend/connector/` 里一共有 15 种连接器（PG、MySQL、S3、Events 及 11 种高度雷同的 SaaS 连接器）。按照融合路线，11 个雷同 SaaS 连接器直接作为上游配套复用；本章集中手写最具代表性的 **10 个核心生产函数**——安全密封 `secretbox`（3）、SSRF `Guard`（2）、PostgreSQL 一致性快照与行流读（2）、不可变快照摘要与差分 `snapshot`（2）以及增量/全量决策 `syncer.readMode`（1）。
+**本章的做法（按需引入 + 代表性选材）**：`steps.py support 03` 只引入数据接入层及其直接依赖（`pkg/secretbox`、`snapshot`、`filesource`、`events`、`store/model`、`config`、`connector` 等，此时依然**不**引入 MySQL `store`、API 或后台 Worker）。`backend/connector/` 里有 15 种连接器（PG、MySQL、S3、Events 及 11 种高度雷同的 SaaS 连接器）；按照融合路线，11 个雷同 SaaS 连接器直接作为上游配套复用，本章集中手写最具代表性的 **9 个核心生产函数**——安全密封 `secretbox`（3）、SSRF `Guard`（2）、PostgreSQL 一致性快照与行流读（2）、不可变快照摘要与差分 `snapshot`（2）。
 
 ```text
-先看哪一层要改（第 3 章 10 个手写单元）：
+先看哪一层要改（第 3 章 9 个手写单元）：
 backend/pkg/secretbox/secretbox.go  → NewKeyring / Seal / Open        轮换 AES-256-GCM + AAD 绑定行上下文
 backend/connector/guard.go          → permits / DialContext           递归拆 NAT64/6to4 + 先解析后直拨防重绑定
 backend/connector/postgres.go       → SourceSnapshot / pgCopyRows     RepeatableRead 统一快照 + row_to_json 流读
 backend/snapshot/changes.go         → Digest / Compare                顺序无关内容摘要 + 新旧快照差分 Delta
-backend/syncer/syncer.go            → readMode                        增量/全量 6 条件自动决策 + 定期对账 + 主键漂移退全量
 ```
 
 ## 本章任务卡
 
 | | |
 | --- | --- |
-| **要解决什么** | 安全接入异构多源数据，解决凭证防跨行复制、防 SSRF/DNS Rebinding、跨表快照一致、顺序无关去重与增量同步决策 |
-| **要实现什么** | `secretbox` 3 函数、`guard` 2 函数、`postgres` 2 函数、`snapshot` 2 函数、`syncer-readMode`（共 10 个生产函数） |
+| **要解决什么** | 安全接入异构多源数据，解决凭证防跨行复制、防 SSRF/DNS Rebinding、跨表快照一致、顺序无关去重与增量 Delta 生成 |
+| **要实现什么** | `secretbox` 3 函数、`guard` 2 函数、`postgres` 2 函数、`snapshot` 2 函数（共 9 个生产函数） |
 | **要调用什么** | `crypto/aes`、`cipher.NewGCM`、`net/netip`、`pgx/v5`、`crypto/sha256`、`slices.SortFunc` |
-| **为什么这样做** | 把安全底座、不可变快照、增量差分与连接器抽象解耦，无论上游是 PostgreSQL CDC、MySQL Binlog、S3 还是 SaaS API，下游 Ontology 和图谱加载器看到的永远是统一的不可变 `.jsonl.gz` 与 Delta 批次 |
+| **为什么这样做** | 把安全底座、不可变快照、增量差分与连接器抽象解耦，无论上游是 PostgreSQL CDC、MySQL Binlog、S3 还是 SaaS API，下游同步编排器（第 5 章）和图谱加载器看到的永远是统一的不可变 `.jsonl.gz` 与 Delta 批次 |
 
 ## 3.1 准备本章工作区
 
@@ -33,7 +32,7 @@ python3 "$UPSTREAM/guide/tools/steps.py" support 03 "$LEARN"
 python3 "$UPSTREAM/guide/tools/steps.py" files 03 | grep "^edit"
 ```
 
-确认编辑清单为：`secretbox.go`、`guard.go`、`postgres.go`、`snapshot/changes.go`、`syncer.go`。
+确认编辑清单为：`secretbox.go`、`guard.go`、`postgres.go`、`snapshot/changes.go`（其余 SaaS 连接器与模型结构体作为编译配套自动就位）。
 
 ## 3.2 第一道安全防线：轮换式 AES-256-GCM 凭证密封（`secretbox.go`）
 
@@ -348,64 +347,21 @@ func Compare(prevPath string, w *Writer, windowed bool, batch *BatchWriter) (Cou
 - **`Compare` 内存极度克制**：在内存里只存 `map[[16]byte][8]byte`（每行仅 24 字节哈希，不存原始 JSON），比出 `changed` 和 `deleted` 键集合后，再各自流式扫一遍新/旧文件写出 `upsert`/`delete` 到 `batch`！
 - **`if !windowed`**：像某些按最近 30 天拉取的窗口表（`Windowed: true`），旧行滑出窗口不等于被删除，因此绝不生成 `delete` 变更！
 
-## 3.6 同步编排大脑：增量还是全量？（`syncer/syncer.go`）
+### 走一遍：Acme Corp 两轮快照的数据轨迹
 
-最后在 `backend/syncer/syncer.go` 实现 `readMode`——它在每次同步开头把 6 个条件全部核验一遍，只要有一条不满足就安全退回全量读取：
+- **第 1 轮**：PostgreSQL 开启统一 `RepeatableRead` 快照流式读取 6 张表 → `Digest` 算出与行序无关的内容哈希，落成不可变 `.jsonl.gz` 快照。
+- **第 2 轮（无变更）**：即使查询行序全乱，排序去重后的 `Digest` 依然一字节不差 → 零 S3 写入、不触发下游图谱刷新。
+- **第 3 轮（`invoices` 改了 1 行）**：`Compare` 仅凭每行 24 字节哈希就定位出变更键集合，再流式扫文件产出精准 `updates=1` 的 Delta 批次（第 5 章引入 `store` 和 `syncer` 后，我们再写 `syncer.readMode` 自动决定何时走全量快照、何时走 CDC 增量！）。
 
-<!-- implement: syncer-readMode -->
-
-```go
-func (s *Syncer) readMode(sync *model.ConnectorSync, c *model.Connector, plan *foundryplan.Plan, tables []connector.Table,
-	previous map[string]*model.ConnectorTable, followed map[string]bool, pushed bool) model.ConnectorSyncMode {
-	if sync.Mode == model.ConnectorSyncFull || c.ChangeCursor == nil || plan.Sync.ReconcileEvery <= 0 && !pushed {
-		return model.ConnectorSyncFull
-	}
-	anyFollowed := false
-	for _, t := range tables {
-		p := previous[t.Name]
-		if p == nil || p.ContentDigest == nil {
-			return model.ConnectorSyncFull
-		}
-		if followed[t.Name] {
-			anyFollowed = true
-			if !pushed && (p.ReconciledAt == nil || !s.now().Before(p.ReconciledAt.Add(plan.Sync.ReconcileEvery))) {
-				return model.ConnectorSyncFull
-			}
-			if len(t.PrimaryKey) > 0 && !slices.Equal(t.PrimaryKey, prevKey(p)) {
-				return model.ConnectorSyncFull
-			}
-		}
-	}
-	if !anyFollowed {
-		return model.ConnectorSyncFull
-	}
-	return model.ConnectorSyncChanges
-}
-```
-
-**逐行看 `readMode()` 的 6 道保险：**
-1. 手动强制全量、首次无 `ChangeCursor`、或非推送源未配定期对账周期 → 走 `full`。
-2. 任意一张选中的表还没同步过或没有 `ContentDigest` → 走 `full`。
-3. 超过定期全量对账间隔 `ReconcileEvery`（推送事件源 `pushed` 除外）→ 走 `full`，定期兜底捕获上游游标漏掉的硬删除或静默修改！
-4. **`!slices.Equal(t.PrimaryKey, prevKey(p))`**：一旦上游 DDL 改了表的主键列（Schema Drift），立刻自动降级 `full`，防止拿错主键把增量合并乱！
-5. 没有任何表被跟踪（`!anyFollowed`）→ 走 `full`。
-
-### 走一遍：Acme Corp 两轮同步的数据轨迹
-
-- **第 1 轮**：`c.ChangeCursor == nil` → `readMode` 返回 `full` → PG 开启统一 `RepeatableRead` 快照读 6 张表 → `Digest` 写入 `connector_tables`，产出 `seq=1` 的 `replace` 批次。
-- **第 2 轮（无变更）**：`readMode` 返回 `changes` → WAL 0 变更 → 零 S3 写入、不触发图谱刷新。
-- **第 3 轮（`invoices` 改了 1 行）**：`Compare`/`Merge` 产出 `updates=1` 的 `seq=2` Delta 批次，并标记下游本体 `OweFoundryRefreshes`（第 6 章的 Diff Reload 会直接消费它！）。
-
-## 3.7 本章验收
+## 3.6 本章验收
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
 go test ./pkg/secretbox/... ./snapshot/... ./connector -run 'TestGuard|TestPostgres'
-go test ./syncer/... -run 'TestReadMode|TestSyncer'
 python3 "$UPSTREAM/guide/tools/steps.py" check 03 "$LEARN"
 ```
 
 所有单测绿灯且 `steps.py check 03 "$LEARN"` 通过！
 
-**新的症状出现了**：数据库和 SaaS 表已经能安全、增量同步了，但企业还有大量直接上传的 CSV/Parquet 文件和 PDF/MDX 会议纪要——怎么防止 10 MB 的 `.gz` 压缩炸弹把内存撑爆？怎么把畸形 PDF 关进内存沙箱？怎么清洗 MDX 代码又不让后面原文高亮的字节偏移全乱掉？第 4 章，我们攻克**文件源与非结构化文档流水线**！
+**新的症状出现了**：数据库和 SaaS 表已经能安全拉取并产出不可变快照与 Delta 批次了，但企业还有大量直接上传的 CSV/Parquet 文件和 PDF/MDX 会议纪要——怎么防止 10 MB 的 `.gz` 压缩炸弹把内存撑爆？怎么把畸形 PDF 关进内存沙箱？怎么清洗 MDX 代码又不让后面原文高亮的字节偏移全乱掉？第 4 章，我们只新增 12 个文件，攻克**文件源与非结构化文档流水线**！

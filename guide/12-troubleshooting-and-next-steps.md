@@ -54,7 +54,7 @@ FOUNDRY_IMAGE=helix-foundry/foundry:local FOUNDRY_SITE_IMAGE=helix-foundry/site:
 
 | 症状 | 最可能的原因 | 定位与修复（对应章节） |
 | --- | --- | --- |
-| **Worker 续约动不动报 `lease lost` 误杀正常任务** | MySQL DSN 没开 `ClientFoundRows=true`，同毫秒 `UPDATE` 返回 `RowsAffected() == 0` | 检查 `openDB` 里 `mc.ClientFoundRows = true`（第 2 章） |
+| **Worker 续约动不动报 `lease lost` 误杀正常任务** | MySQL DSN 没开 `ClientFoundRows=true`，同毫秒 `UPDATE` 返回 `RowsAffected() == 0` | 检查 `openDB` 里 `mc.ClientFoundRows = true`（第 11 章） |
 | **高并发时 MySQL 频繁报 `Error 1213: Deadlock`** | 不同事务锁表顺序不一致 | 严格遵守全局加锁顺序：`foundry_ontologies (ORDER BY created_at, id)` → `connectors` → `foundry_document_sets (ORDER BY id)` → `foundry_documents / connector_tables`（第 3 章） |
 | **PostgreSQL 只读账号同步找不到主/外键** | 查了 `information_schema`，PG 对非表 owner 隐藏约束 | 改查 `pg_catalog.pg_constraint`（第 3 章） |
 | **删除 PG 连接器后客户库磁盘持续上涨** | 未清理 PG 逻辑复制槽 `helix_foundry_<id>`，WAL 无法回收 | 实现 `Releaser.Release` 并接入后台 `ListStrandedConnectorCursors` 清槽（第 3 章） |

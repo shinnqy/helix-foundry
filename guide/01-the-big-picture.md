@@ -73,20 +73,20 @@
 下面这些问题你现在不用背，只需看清它们**环环相扣的先后顺序**——这就是第 2～12 章的推进路线：
 
 ```text
-入口 backend/cmd/foundry
-└─ 第 2 章：打通真实入口、MySQL 租约队列 claimLease 与逆序优雅停机
+入口 backend/cmd/foundry（从 11 个文件起步，按 Go 包依赖逐章叠加）
+└─ 第 2 章：仅 11 个文件，写通最小可运行骨架（探针 + 优雅停机）与 tasks.Tick 节拍器
    │
-   ├─ 症状：多源数据怎么安全接进来？ → 第 3 章：凭证密封、SSRF Guard、PG 快照、快照差分与增量决策
-   ├─ 症状：除了表还有 CSV/PDF/MDX → 第 4 章：防压缩炸弹预算、类型格、保长 MDX 脱敏、WASM PDFium
+   ├─ 症状：多源数据怎么安全接进来？ → 第 3 章：凭证密封、SSRF Guard、PG 快照与不可变快照差分
+   ├─ 症状：除了表还有 CSV/PDF/MDX → 第 4 章：防压缩炸弹预算、类型格、保长 MDX 脱敏、WASM PDFium（仅 +12 文件）
    │
-   ├─ 症状：原始表和文档语义割裂   → 第 5 章：详细拆解 Ontology（实体/关系/Datalog 规则/映射/版本 CAS）
-   ├─ 症状：手写本体与抽取太慢     → 第 6 章：Ontology Agent（密钥隔离、多轮 Turn、Diff Reload、租约围栏）
-   ├─ 症状：如何安全写进 HelixDB   → 第 7 章：helixgateway、graphproxy 读写/只读防走私、图内证据模型
+   ├─ 症状：队列怎么不重跑、语义咋统一 → 第 5 章：MySQL 租约 claimLease、增量决策 readMode 与 Ontology 建模/版本 CAS
+   ├─ 症状：手写大本体太慢         → 第 6 章：Ontology Agent（源标识、文档路由、密钥隔离、准入门禁、多轮 Turn）
+   ├─ 症状：如何安全写进 HelixDB   → 第 7 章：helixgateway、graphproxy 读写/只读防走私、Diff Reload 与租约硬围栏
    │
    ├─ 症状：抽取有歧义、图会腐化   → 第 8 章：决策回写与别名、自愈审计、DAG 防环、数据源级细粒度授权
    ├─ 症状：怎么支撑图探索与读规则 → 第 9 章：foundry-read 并发限流、HelixDB 直查审核/引文、前端复用说明
    ├─ 症状：外部 Agent 和看板怎么用 → 第 10 章：多步 Ask 撤权复验、HTTP Ask 幂等、防 DNS Rebinding、脱敏看板
-   ├─ 症状：怎么科学评测质量与价值 → 第 11 章：Assess 裁判、漏斗洞察、Probe 活体探针、ReviseEval 干跑
+   ├─ 症状：怎么评测并总装完整后端 → 第 11 章：Assess/漏斗/Probe/ReviseEval + 升级 cmd/foundry 生产总装（main/run/openDB/serve）
    └─ 收尾：第 12 章复制前端与 agent-host 合拢全栈，整仓 audit / check / build 验收
 ```
 
@@ -122,4 +122,4 @@ python3 "$UPSTREAM/guide/tools/steps.py" files 02 | head -n 10
 
 能看到 `steps.py files 02` 正常列出第 2 章的 `support` 与 `edit` 文件清单，环境就算验收通过。
 
-下一章，我们直接在 `$LEARN` 目录里启动，从 `backend/cmd/foundry/main.go` 写起，把整个后端的真实入口与 MySQL 租约底座亲手搭起来！
+下一章，我们直接在 `$LEARN` 目录里从**仅 11 个文件**起步，把最小可运行骨架与后台 Worker 节拍器亲手跑通！
