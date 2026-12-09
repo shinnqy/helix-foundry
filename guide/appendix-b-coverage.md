@@ -74,7 +74,7 @@
 
 - **成品范围**：执行完第 2～12 章后，`$LEARN` 包含与基准提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8` 逐字节一致的完整可运行后端、JSON Schema 契约、单机 Docker 编排、示例工具、本地代理 `agent-host` 和完整 Next.js 前端站点（不含 `docs/`、`.github/`、`plans/`、`tests/docs/`）。
 - **外部运行时依赖**：Rust `ontology-agent` 容器镜像、HelixDB、SeaweedFS、MySQL 8、PostgreSQL 与 LLM 模型端点。
-- **验证方式**：每章末尾执行对应包的 `go build ./...` / `go test` 与 `steps.py check <章> "$LEARN"`；第 12 章执行 `steps.py audit 12`、`steps.py check 12 "$LEARN"`、`go vet ./...` 与本地 Docker 全栈验收。
+- **验证方式**：第 2～10 章每章都将本章子系统通过 `<!-- insert-before -->` 接入学习者自己的演进式 `cmd/foundry/main.go`，**100% 脱离原项目**在 `$LEARN` 中实跑 `go run ./cmd/foundry` + `curl`/本地 Docker 验收本章核心能力并附排障表，再跑包内 `go test -v` 与可选 `steps.py check <章> "$LEARN"`；第 11 章升级为完整生产 `cmd/foundry` 并实测 `init-secrets` 与评测/总装单测；第 12 章执行 `steps.py audit 12`、`steps.py check 12 "$LEARN"`、`go vet ./...` 与本地 Docker 全栈验收。
 
 ---
 

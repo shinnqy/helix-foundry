@@ -347,22 +347,436 @@ func Compare(prevPath string, w *Writer, windowed bool, batch *BatchWriter) (Cou
 - **`Compare` 内存极度克制**：在内存里只存 `map[[16]byte][8]byte`（每行仅 24 字节哈希，不存原始 JSON），比出 `changed` 和 `deleted` 键集合后，再各自流式扫一遍新/旧文件写出 `upsert`/`delete` 到 `batch`！
 - **`if !windowed`**：像某些按最近 30 天拉取的窗口表（`Windowed: true`），旧行滑出窗口不等于被删除，因此绝不生成 `delete` 变更！
 
-### 走一遍：Acme Corp 两轮快照的数据轨迹
+## 3.6 衔接第 2 章：把连接器、安全防线与快照接进 `cmd/foundry`
 
-- **第 1 轮**：PostgreSQL 开启统一 `RepeatableRead` 快照流式读取 6 张表 → `Digest` 算出与行序无关的内容哈希，落成不可变 `.jsonl.gz` 快照。
-- **第 2 轮（无变更）**：即使查询行序全乱，排序去重后的 `Digest` 依然一字节不差 → 零 S3 写入、不触发下游图谱刷新。
-- **第 3 轮（`invoices` 改了 1 行）**：`Compare` 仅凭每行 24 字节哈希就定位出变更键集合，再流式扫文件产出精准 `updates=1` 的 Delta 批次（第 5 章引入 `store` 和 `syncer` 后，我们再写 `syncer.readMode` 自动决定何时走全量快照、何时走 CDC 增量！）。
+核心算法写完了，不能只躺在包里当“孤岛代码”。现在我们直接把 `secretbox`、`connector.Guard`、`postgresKind`（`SourceSnapshot` + `pgCopyRows`）和 `snapshot`（`Digest` + `Compare`）挂到第 2 章搭建好的 `cmd/foundry` `:8081` 业务总线上，让 `cmd/foundry` 立刻具备真实的多源接入与增量差分能力！
 
-## 3.6 本章验收
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前补充依赖包：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"bytes"
+	"encoding/hex"
+	"io"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/helixdb/helix-foundry/backend/connector"
+	"github.com/helixdb/helix-foundry/backend/pkg/secretbox"
+	"github.com/helixdb/helix-foundry/backend/snapshot"
+```
+
+在 `// +guide:routes` 前把连接器路由挂进 `apiMux`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh03Connectors(apiMux, *dataDir)
+```
+
+在 `// +guide:handlers` 前实现 `registerCh03Connectors`（用本地磁盘目录承接不可变快照，完整驱动本章手写的全部 9 个函数）：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+type localSnapStore struct{ dir string }
+
+func (s localSnapStore) Put(_ context.Context, key string, body io.ReadSeeker) error {
+	dst := filepath.Join(s.dir, filepath.FromSlash(key))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	_, err = io.Copy(f, body)
+	return err
+}
+
+func (s localSnapStore) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	return os.Open(filepath.Join(s.dir, filepath.FromSlash(key)))
+}
+
+func (s localSnapStore) Delete(_ context.Context, key string) error {
+	return os.Remove(filepath.Join(s.dir, filepath.FromSlash(key)))
+}
+
+type storedConnector struct {
+	ID           string
+	Settings     json.RawMessage
+	SealedSecret []byte
+	KeyID        string
+	AllowPrivate bool
+	LastDigest   map[string][]byte
+	LastPath     map[string]string
+}
+
+func registerCh03Connectors(mux *http.ServeMux, dataDir string) {
+	k1 := bytes.Repeat([]byte{0x11}, 32)
+	k2 := bytes.Repeat([]byte{0x22}, 32)
+	ring, err := secretbox.NewKeyring("v1", map[string][]byte{"v1": k1, "v2": k2})
+	if err != nil {
+		panic(err)
+	}
+	var mu sync.Mutex
+	conns := map[string]*storedConnector{}
+	snaps := localSnapStore{dir: filepath.Join(dataDir, "snapshots")}
+	var seq atomic.Int64
+
+	// 1) 创建连接器：先做 SSRF Guard 拦截测试，再用 secretbox 绑定 connector ID 密封密码
+	mux.HandleFunc("POST /v1/connectors", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID           string          `json:"id"`
+			Host         string          `json:"host"`
+			Port         int             `json:"port"`
+			Settings     json.RawMessage `json:"settings"`
+			Secret       string          `json:"secret"`
+			AllowPrivate bool            `json:"allow_private"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		guard := connector.Guard{AllowPrivate: req.AllowPrivate}
+		if req.Host != "" {
+			port := req.Port
+			if port == 0 {
+				port = 5432
+			}
+			conn, err := guard.DialContext(r.Context(), "tcp", net.JoinHostPort(req.Host, fmt.Sprintf("%d", port)))
+			if err != nil {
+				status := http.StatusBadGateway
+				if errors.Is(err, connector.ErrPrivateAddress) {
+					status = http.StatusBadRequest
+				}
+				writeJSON(w, status, map[string]any{"error": err.Error(), "blocked_private": errors.Is(err, connector.ErrPrivateAddress)})
+				return
+			}
+			_ = conn.Close()
+		}
+		sealed, keyID, err := ring.Seal([]byte(req.Secret), connector.SecretContext(req.ID))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		mu.Lock()
+		conns[req.ID] = &storedConnector{
+			ID: req.ID, Settings: req.Settings, SealedSecret: sealed, KeyID: keyID, AllowPrivate: req.AllowPrivate,
+			LastDigest: map[string][]byte{}, LastPath: map[string]string{},
+		}
+		mu.Unlock()
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"id": req.ID, "key_id": keyID, "ciphertext_bytes": len(sealed),
+		})
+	})
+
+	// 2) 校验 AAD 绑定：用原 ID 解密成功，换另一个 ID 解密必须返回 ErrOpen
+	mux.HandleFunc("POST /v1/connectors/{id}/verify-seal", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		asID := r.URL.Query().Get("as")
+		if asID == "" {
+			asID = id
+		}
+		mu.Lock()
+		c := conns[id]
+		mu.Unlock()
+		if c == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "connector not found"})
+			return
+		}
+		plain, err := ring.Open(c.SealedSecret, c.KeyID, connector.SecretContext(asID))
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error(), "is_err_open": errors.Is(err, secretbox.ErrOpen)})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"opened": true, "secret_len": len(plain), "key_id": c.KeyID})
+	})
+
+	// 3) 触发真实 PostgreSQL 跨表一致快照同步 + 顺序无关 Digest + 增量 Compare
+	mux.HandleFunc("POST /v1/connectors/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		windowed := r.URL.Query().Get("windowed") == "true"
+		pause, _ := time.ParseDuration(r.URL.Query().Get("pause_after_first"))
+		mu.Lock()
+		c := conns[id]
+		mu.Unlock()
+		if c == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "connector not found"})
+			return
+		}
+		plain, err := ring.Open(c.SealedSecret, c.KeyID, connector.SecretContext(c.ID))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		cat := connector.NewCatalog(connector.DefaultEndpoints(), connector.Guard{AllowPrivate: c.AllowPrivate}, connector.S3Options{}, connector.EventsOptions{})
+		kind, err := cat.Kind("postgres")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		prepared, err := kind.Prepare(connector.Source{Settings: c.Settings, Secret: string(plain), ConnectorID: c.ID})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		src := connector.Source{Settings: prepared, Secret: string(plain), ConnectorID: c.ID, ForSync: true}
+		disc, err := kind.Discover(r.Context(), src)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		snap, err := kind.(connector.SnapshotKind).SourceSnapshot(r.Context(), src)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		defer snap.Close()
+
+		type tableReport struct {
+			Table     string `json:"table"`
+			Rows      int64  `json:"rows"`
+			Digest    string `json:"digest"`
+			Unchanged bool   `json:"unchanged"`
+			Inserts   int64  `json:"inserts"`
+			Updates   int64  `json:"updates"`
+			Deletes   int64  `json:"deletes"`
+		}
+		var reports []tableReport
+		for i, tbl := range disc.Tables {
+			if i == 1 && pause > 0 {
+				time.Sleep(pause)
+			}
+			sw, err := snapshot.NewWriter(dataDir, 100000, 64<<20)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writtenTbl, err := kind.Sync(r.Context(), snap.Source, tbl, sw)
+			if err != nil {
+				_ = sw.Close()
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+			pairs, err := sw.Hash(writtenTbl.PrimaryKey)
+			if err != nil {
+				_ = sw.Close()
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			digest := snapshot.Digest(pairs, len(writtenTbl.PrimaryKey) > 0)
+			mu.Lock()
+			prevDigest := c.LastDigest[writtenTbl.Name]
+			prevPath := c.LastPath[writtenTbl.Name]
+			mu.Unlock()
+
+			rep := tableReport{Table: writtenTbl.Name, Rows: sw.Rows(), Digest: hex.EncodeToString(digest)}
+			if bytes.Equal(prevDigest, digest) {
+				rep.Unchanged = true
+			} else {
+				if prevPath != "" {
+					bw, err := snapshot.NewBatchWriter(dataDir)
+					if err != nil {
+						_ = sw.Close()
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+						return
+					}
+					counts, err := snapshot.Compare(prevPath, sw, windowed, bw)
+					_ = bw.Close()
+					if err != nil {
+						_ = sw.Close()
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+						return
+					}
+					rep.Inserts, rep.Updates, rep.Deletes = counts.Inserts, counts.Updates, counts.Deletes
+				}
+				key := snapshot.Key("ws-local", c.ID, writtenTbl.Name, fmt.Sprintf("snap-%d", seq.Add(1)))
+				if err := sw.Upload(r.Context(), snaps, key); err != nil {
+					_ = sw.Close()
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
+				mu.Lock()
+				c.LastDigest[writtenTbl.Name] = digest
+				c.LastPath[writtenTbl.Name] = filepath.Join(snaps.dir, filepath.FromSlash(key))
+				mu.Unlock()
+			}
+			_ = sw.Close()
+			reports = append(reports, rep)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"connector": c.ID, "tables": reports})
+	})
+
+	// 4) 顺序无关 Digest 快速实测（不依赖外部库也可立即验证行序打乱后摘要一致）
+	mux.HandleFunc("POST /v1/snapshots/order-check", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Key  []string          `json:"key"`
+			Rows []json.RawMessage `json:"rows"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		hashOrder := func(rows []json.RawMessage) (string, error) {
+			sw, err := snapshot.NewWriter(dataDir, 10000, 16<<20)
+			if err != nil {
+				return "", err
+			}
+			defer func() { _ = sw.Close() }()
+			for _, row := range rows {
+				if err := sw.WriteJSON([]byte(strings.TrimSpace(string(row)))); err != nil {
+					return "", err
+				}
+			}
+			pairs, err := sw.Hash(req.Key)
+			if err != nil {
+				return "", err
+			}
+			return hex.EncodeToString(snapshot.Digest(pairs, len(req.Key) > 0)), nil
+		}
+		d1, err := hashOrder(req.Rows)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		rev := make([]json.RawMessage, len(req.Rows))
+		for i := range req.Rows {
+			rev[len(req.Rows)-1-i] = req.Rows[i]
+		}
+		d2, err := hashOrder(rev)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"digest_forward": d1, "digest_reversed": d2, "equal": d1 == d2})
+	})
+}
+```
+
+## 3.7 本章验收（脱离原项目，在 `$LEARN` 中独立实跑 + 本地 Docker PostgreSQL）
+
+### 第一步：启动本地 PostgreSQL 容器并灌入 Acme 关联表
+
+```bash
+docker run -d --rm --name foundry-lab-pg \
+  -p 127.0.0.1:5433:5432 \
+  -e POSTGRES_USER=acme -e POSTGRES_PASSWORD=acme -e POSTGRES_DB=acme \
+  postgres:16
+
+# 等待就绪后创建两张关联表（accounts 与 subscriptions）
+until docker exec foundry-lab-pg pg_isready -U acme -d acme >/dev/null 2>&1; do sleep 1; done
+docker exec -i foundry-lab-pg psql -U acme -d acme <<'SQL'
+CREATE TABLE accounts (
+  account_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  segment TEXT NOT NULL
+);
+CREATE TABLE subscriptions (
+  sub_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(account_id),
+  plan TEXT NOT NULL,
+  mrr INT NOT NULL
+);
+INSERT INTO accounts VALUES ('ACC-1', 'Northwind', 'enterprise'), ('ACC-2', 'Globex', 'midmarket');
+INSERT INTO subscriptions VALUES ('SUB-1', 'ACC-1', 'Enterprise', 5000), ('SUB-2', 'ACC-2', 'Pro', 1200);
+SQL
+```
+
+### 第二步：启动你自己在 `$LEARN` 中写出的 `cmd/foundry`
+
+```bash
+cd "$LEARN/backend"
+go run ./cmd/foundry
+```
+
+### 第三步：逐项用 `curl` + `psql` 实测 5 大核心能力
+
+另开一个终端依次运行：
+
+**① 验证 SSRF 防线拦截云元数据、NAT64 和 6to4 伪装 IPv6：**
+```bash
+for host in 169.254.169.254 64:ff9b::10.0.0.1 2002:0a00:0001::1; do
+  echo "=== Testing SSRF host: $host ==="
+  curl -s -X POST http://127.0.0.1:8081/v1/connectors \
+    -H 'Content-Type: application/json' \
+    -d "{\"id\":\"evil\",\"host\":\"$host\",\"port\":5432,\"secret\":\"x\",\"allow_private\":false}"
+done
+```
+预期：全部返回 `400` 与 `"blocked_private":true`。
+
+**② 注册本地 Acme PostgreSQL 并验证 `secretbox` AAD 防跨行复制：**
+```bash
+curl -s -X POST http://127.0.0.1:8081/v1/connectors \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"acme-pg","host":"127.0.0.1","port":5433,"allow_private":true,"secret":"acme","settings":{"host":"127.0.0.1","port":5433,"database":"acme","user":"acme","sslmode":"disable"}}'
+
+# 用自己的 ID 解密 → 成功
+curl -s -X POST http://127.0.0.1:8081/v1/connectors/acme-pg/verify-seal
+# 伪装成另一个连接器 ID 企图解开同一份密文 → 必须返回 403 + is_err_open: true！
+curl -s -X POST 'http://127.0.0.1:8081/v1/connectors/acme-pg/verify-seal?as=other-tenant'
+```
+
+**③ 验证真实 PostgreSQL 跨表一致性快照（防悬空外键）：**
+```bash
+# 同步表 1 (accounts) 后暂停 3 秒再读表 2 (subscriptions)
+curl -s -X POST 'http://127.0.0.1:8081/v1/connectors/acme-pg/sync?pause_after_first=3s' &
+SYNC_PID=$!
+sleep 1
+# 趁两次读表之间，往真实 PG 同时插入新客户 ACC-3 与新订阅 SUB-3！
+docker exec -i foundry-lab-pg psql -U acme -d acme -c \
+  "INSERT INTO accounts VALUES ('ACC-3','Initech','smb'); INSERT INTO subscriptions VALUES ('SUB-3','ACC-3','Starter',300);"
+wait $SYNC_PID
+```
+预期：响应中 **`accounts` 为 2 行，`subscriptions` 也严格为 2 行**（因为 `SourceSnapshot` 用 `RepeatableRead` 把两张表钉在了同一快照时刻，绝不会出现 `accounts=2` 却读出指向 `ACC-3` 的悬空外键 `SUB-3`！）。
+
+**④ 验证顺序无关去重摘要（`Digest`）：**
+```bash
+# 立即再同步一次（此时 ACC-3/SUB-3 已在库里，先记下新快照）
+curl -s -X POST http://127.0.0.1:8081/v1/connectors/acme-pg/sync
+# 无变更再同步一次 → unchanged 必须为 true，digest 逐字节相同！
+curl -s -X POST http://127.0.0.1:8081/v1/connectors/acme-pg/sync
+# 正序 vs 逆序行集直接比对 → equal 必须为 true！
+curl -s -X POST http://127.0.0.1:8081/v1/snapshots/order-check \
+  -H 'Content-Type: application/json' \
+  -d '{"key":["id"],"rows":[{"id":"1","v":"a"},{"id":"2","v":"b"},{"id":"3","v":"c"}]}'
+```
+
+**⑤ 验证精准增量 Delta（`Compare` 1 增 1 改 1 删 + 窗口表不误删）：**
+```bash
+docker exec -i foundry-lab-pg psql -U acme -d acme <<'SQL'
+INSERT INTO accounts VALUES ('ACC-4', 'Umbrella', 'enterprise');
+UPDATE accounts SET segment = 'strategic' WHERE account_id = 'ACC-1';
+DELETE FROM subscriptions WHERE sub_id = 'SUB-3';
+DELETE FROM accounts WHERE account_id = 'ACC-3';
+SQL
+curl -s -X POST http://127.0.0.1:8081/v1/connectors/acme-pg/sync
+```
+预期：`public.accounts` 精确输出 **`"inserts":1,"updates":1,"deletes":1`**，`public.subscriptions` 精确输出 **`"deletes":1`**！若带上 `?windowed=true` 再删一行测试，`deletes` 必为 `0`。
+
+（实验完毕后可运行 `docker stop foundry-lab-pg` 清理容器。）
+
+**如果结果不对：**
+| 现象 | 最可能的原因 |
+| --- | --- |
+| `64:ff9b::10.0.0.1` 没被拦住 | `guard.permits` 漏了 `nat64.Contains(addr)` 解包成 IPv4 后递归判断 |
+| `?as=other-tenant` 竟然解开了密文 | `secretbox.Seal` 或 `Open` 没把 `associatedData(keyID, context)` 传进 GCM AAD |
+| 第 3 步并发写入时读出 `accounts=2, subscriptions=3` | `postgres.SourceSnapshot` 没把 `tx` 赋给 `read.held` 或隔离级别不是 `pgx.RepeatableRead` |
+| `order-check` 返回 `"equal":false` | `snapshot.Digest` 忘了按 `(Key, Row)` 排序后再喂给 SHA-256 |
+
+### 第四步：边界单测与代码基准核对
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./pkg/secretbox/... ./snapshot/...
-go test ./connector -run 'TestGuard'
+go test -v ./pkg/secretbox/... ./snapshot/...
+go test -v ./connector -run 'TestGuard'
 python3 "$UPSTREAM/guide/tools/steps.py" check 03 "$LEARN"
 ```
 
-所有单测绿灯且 `steps.py check 03 "$LEARN"` 通过！
+所有现象、单测与 `steps.py check 03 "$LEARN"` 全部绿灯！
 
-**新的症状出现了**：数据库和 SaaS 表已经能安全拉取并产出不可变快照与 Delta 批次了，但企业还有大量直接上传的 CSV/Parquet 文件和 PDF/MDX 会议纪要——怎么防止 10 MB 的 `.gz` 压缩炸弹把内存撑爆？怎么把畸形 PDF 关进内存沙箱？怎么清洗 MDX 代码又不让后面原文高亮的字节偏移全乱掉？第 4 章，我们只新增 12 个文件，攻克**文件源与非结构化文档流水线**！
+**新的症状出现了**：现在你自己的 `cmd/foundry` 已经能安全接入真实 PostgreSQL 并产出不可变快照与增量 Delta 了，但企业还有大量直接上传的 CSV/Parquet 文件和 PDF/MDX 会议纪要——怎么防止 10 MB 的 `.gz` 压缩炸弹把内存撑爆？怎么把畸形 PDF 关进 WASM 沙箱？怎么清洗 MDX 代码又不让后面原文高亮的字节偏移全乱掉？第 4 章，我们攻克**文件源与非结构化文档流水线**，并直接把它们挂进 `cmd/foundry` 的 `:8081` 服务里现场实测！

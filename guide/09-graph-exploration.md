@@ -402,16 +402,283 @@ func (s *Service) foundryFactQuote(ctx context.Context, o *foundrymodel.FoundryO
 3. **文档溯源高亮（`src/web/areas/documents/`）**：用 `utf16At()` 把 Rust UTF-8 字节偏移转为 JS UTF-16 下标，还原第 4 章 `BlankMDX` 抹空的 MDX 代码，再通过 `rehypeMarks` 在 HAST 纯文本叶子节点级包裹 `<mark>`，绝不破坏 Markdown 加粗/链接排版。
 4. **审核队列与证明树（`src/shared/foundry-read.ts`、`src/web/areas/reviews/`）**：前端对 `explain` 证明树跑防环校验，并按每决策解锁事实数（ROI）排序 + 每 9 张插 1 张随机分层抽样卡（第 11 章）。
 
-## 9.5 本章验收
+## 9.5 接入第 2 章骨架：在 `cmd/foundry` 内起跑真实 `foundry-read` 与 `api.Service` 审核查询
+
+现在我们把本章手写的 `services/foundry-read`（含每工作区 4 并发隔离 `workspaceLimit`）与 `api.Service`（含 `ListFoundryReviews` 的防跨 Load 翻页令牌与 `FoundryReviewEntity` 组装）真正装配进你的 `cmd/foundry`！
+- `POST /v1/explore/read?workspace=ws_a&delay_ms=400`：走真实 gRPC 调进程内启动的 `foundryread.Service`，验证每工作区超过 `MaxReadsPerWorkspace`（4 并发）立即返回 `429 ResourceExhausted`，而另一工作区 `ws_b` 丝毫不受影响！
+- `GET /v1/explore/reviews?page_token=...`：走真实 `api.Service.ListFoundryReviews`，从图读源返回带实体挂载与 `settle` 判定的审核卡片，并验证传入旧 Load 的 `page_token`（如 `load-old:50`）立即被 `412 FailedPrecondition` 拒之门外！
+
+### 1. 追加 import 与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"log/slog"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"github.com/helixdb/helix-foundry/backend/api"
+	"github.com/helixdb/helix-foundry/backend/config"
+	foundryv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/helix/foundry/v1"
+	foundryreadv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/helix/foundryread/v1"
+	"github.com/helixdb/helix-foundry/backend/ports"
+	foundryread "github.com/helixdb/helix-foundry/backend/services/foundry-read"
+```
+
+在 `// +guide:routes` 前挂载本章服务与路由：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh09Explore(ctx, apiMux, logger, p)
+```
+
+### 2. 追加处理器与进程内 `foundry-read` / `api.Service` 装配
+
+在 `// +guide:handlers` 前追加 `registerCh09Explore`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+type labReadAgentServer struct {
+	agentv1.UnimplementedAgentServer
+	delay atomic.Int64
+}
+
+func (s *labReadAgentServer) GetInfo(context.Context, *agentv1.GetInfoRequest) (*agentv1.GetInfoResponse, error) {
+	return &agentv1.GetInfoResponse{ContractVersion: ontologyagent.ContractVersion}, nil
+}
+
+func (s *labReadAgentServer) Read(ctx context.Context, _ *agentv1.ReadRequest) (*agentv1.ReadResponse, error) {
+	if ms := s.delay.Load(); ms > 0 {
+		select {
+		case <-time.After(time.Duration(ms) * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &agentv1.ReadResponse{
+		ResultJson: `{"as_of":"2026-10-20","results":[{"ok":{"kind":"query"}}],"stats":{"instances":1,"wall_ms":1}}`,
+	}, nil
+}
+
+type labExploreStore struct {
+	store.Store
+	currentLoad string
+}
+
+func (s *labExploreStore) GetFoundryOntology(_ context.Context, workspaceID, id string) (*model.FoundryOntology, error) {
+	loadID := s.currentLoad
+	return &model.FoundryOntology{
+		ID: id, WorkspaceID: workspaceID, ProjectID: "proj_demo", TenantID: "tenant_" + workspaceID,
+		CurrentLoadID: &loadID,
+	}, nil
+}
+
+func (s *labExploreStore) GetFoundryLoad(_ context.Context, ontologyID, id string) (*model.FoundryLoad, error) {
+	return &model.FoundryLoad{
+		ID: id, OntologyID: ontologyID, VersionID: "ver_1", Status: model.FoundryLoadReady,
+	}, nil
+}
+
+type labExploreDBs struct{ endpoint string }
+
+func (d labExploreDBs) Get(_ context.Context, tenantID string) (ports.Database, error) {
+	ws := strings.TrimPrefix(tenantID, "tenant_")
+	return ports.Database{TenantID: tenantID, WorkspaceID: ws, ProjectID: "proj_demo", Name: "demo"}, nil
+}
+func (d labExploreDBs) Live(ctx context.Context, tenantID string) (ports.Database, error) {
+	return d.Get(ctx, tenantID)
+}
+func (d labExploreDBs) Endpoint(_ context.Context, _, path string) (string, error) {
+	return d.endpoint + path, nil
+}
+
+type labGraphReader struct{}
+
+func (labGraphReader) ReadQuery(_ context.Context, _ string, _ []byte) (int, []byte, error) {
+	body := `{"items":[{"$id":101,"review_key":"r-resolve","reason":"unresolved","type":"Customer","doc_id":"doc-a","norm_name":"globexx","candidates":["cus_1","cus_2"],"quote":"Globexx","section":1,"start":4,"end":11,"confidence":0.42}],"review_concerns":[{"$from":101,"$to":201}],"concerned":[{"$id":201,"$label":"Customer","entity_key":"cus_1","name":"Globex Corp"}]}`
+	return http.StatusOK, []byte(body), nil
+}
+
+func freeLoopbackAddr() string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "alloc loopback port:", err)
+		os.Exit(1)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func registerCh09Explore(ctx context.Context, mux *http.ServeMux, logger *slog.Logger, p *probes) {
+	agentLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch09 read agent listen:", err)
+		os.Exit(1)
+	}
+	readAgent := &labReadAgentServer{}
+	agentGRPC := grpc.NewServer()
+	agentv1.RegisterAgentServer(agentGRPC, readAgent)
+	go func() { _ = agentGRPC.Serve(agentLn) }()
+
+	readGRPCAddr := freeLoopbackAddr()
+	readHTTPAddr := freeLoopbackAddr()
+	cfg := &config.Config{}
+	cfg.Host.Local = true
+	cfg.Billing.Plans = []config.PlanConfig{{Code: "free"}}
+	cfg.Foundry.Read.AgentAddr = agentLn.Addr().String()
+	cfg.Foundry.Read.GRPC.Listen = readGRPCAddr
+	cfg.Foundry.Read.HTTP.Listen = readHTTPAddr
+
+	memStore := &labExploreStore{currentLoad: "load-1"}
+	memDBs := labExploreDBs{endpoint: "http://127.0.0.1:6969"}
+	readSvc, err := foundryread.New(foundryread.Deps{
+		Cfg: cfg, Logger: logger, Health: p, DB: memStore, Databases: memDBs,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch09 foundry-read new:", err)
+		os.Exit(1)
+	}
+	go func() { _ = readSvc.Start(ctx) }()
+
+	readConn, err := grpc.NewClient(readGRPCAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch09 dial foundry-read:", err)
+		os.Exit(1)
+	}
+	readClient := foundryreadv1.NewFoundryReadClient(readConn)
+
+	apiSvc, err := api.New(api.Deps{
+		Cfg: cfg, Logger: logger, DB: memStore, Databases: memDBs, Graph: labGraphReader{},
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch09 api.New:", err)
+		os.Exit(1)
+	}
+
+	mux.HandleFunc("POST /v1/explore/read", func(w http.ResponseWriter, r *http.Request) {
+		ws := r.URL.Query().Get("workspace")
+		if ws == "" {
+			ws = "ws_a"
+		}
+		if d := r.URL.Query().Get("delay_ms"); d != "" {
+			if ms, err := strconv.ParseInt(d, 10, 64); err == nil {
+				readAgent.delay.Store(ms)
+			}
+		}
+		resp, err := readClient.Read(r.Context(), &foundryreadv1.ReadRequest{
+			WorkspaceId:     ws,
+			OntologyId:      "ont_1",
+			LoadId:          "load-1",
+			OntologyVersion: "1",
+			OntologyToml:    "[ontology]\nname = \"demo\"\n",
+			ReadsJson:       `[{"query":{"start":{"type":"Customer"}}}]`,
+		})
+		if err != nil {
+			code := http.StatusInternalServerError
+			switch status.Code(err) {
+			case codes.ResourceExhausted:
+				code = http.StatusTooManyRequests
+			case codes.InvalidArgument:
+				code = http.StatusBadRequest
+			}
+			writeJSON(w, code, map[string]any{"workspace": ws, "grpc_code": status.Code(err).String(), "error": status.Convert(err).Message()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workspace": ws, "result": json.RawMessage(resp.GetResultJson())})
+	})
+
+	mux.HandleFunc("GET /v1/explore/reviews", func(w http.ResponseWriter, r *http.Request) {
+		actor := ports.Actor{
+			Source:      ports.SourceUser,
+			UserID:      "usr_demo",
+			WorkspaceID: "ws_a",
+			QueryRead:   ports.AllProjects(),
+		}
+		out, err := apiSvc.ListFoundryReviews(ports.WithActor(r.Context(), actor), &foundryv1.ListFoundryReviewsRequest{
+			WorkspaceId: "ws_a",
+			OntologyId:  "ont_1",
+			PageToken:   r.URL.Query().Get("page_token"),
+		})
+		if err != nil {
+			code := http.StatusInternalServerError
+			switch status.Code(err) {
+			case codes.FailedPrecondition:
+				code = http.StatusPreconditionFailed
+			case codes.InvalidArgument:
+				code = http.StatusBadRequest
+			}
+			writeJSON(w, code, map[string]any{"grpc_code": status.Code(err).String(), "error": status.Convert(err).Message()})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+}
+```
+
+## 9.6 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑验证）
+
+### 第一步：启动你自己的 `cmd/foundry`
+
+```bash
+cd "$LEARN/backend"
+go run ./cmd/foundry -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083
+```
+
+### 第二步：另开终端，逐项验证本章 2 个核心工程问题
+
+1. **验证 `foundry-read` 单工作区并发上限（4 并发隔离：第 5 个起打满 `429 ResourceExhausted`，另一工作区 `ws_b` 秒回 `200`！）**
+
+```bash
+# 对 ws_a 同时发起 6 个各耗时 500ms 的 Read 请求 + 对 ws_b 发起 1 个并发请求
+for i in $(seq 1 6); do
+  curl -s -o /dev/null -w "ws_a#$i -> HTTP %{http_code}\n" -X POST 'http://127.0.0.1:18081/v1/explore/read?workspace=ws_a&delay_ms=500' &
+done
+sleep 0.1
+curl -s -o /dev/null -w "ws_b#1 -> HTTP %{http_code}\n" -X POST 'http://127.0.0.1:18081/v1/explore/read?workspace=ws_b&delay_ms=500' &
+wait
+```
+
+预期输出：
+- `ws_a` 的 6 个并发请求中，恰好 **4 个返回 `HTTP 200`**，超出并发配额的 **2 个立刻返回 `HTTP 429`（`ResourceExhausted`）**；
+- 与此同时，另一个工作区 **`ws_b#1` 稳稳返回 `HTTP 200`**，彻底证明租户间读并发完全隔离！
+
+2. **验证 `api.Service.ListFoundryReviews`：实体挂载、处置判定与跨 Load 翻页令牌拦截**
+
+```bash
+# 2a) 拉取当前 Load（load-1）审核队列：应返回 r-resolve 及其关联实体 Globex Corp！
+curl -sf 'http://127.0.0.1:18081/v1/explore/reviews'
+echo
+
+# 2b) 模拟后台切 Load 后前端拿着旧令牌 load-old:50 翻页：应立刻返回 HTTP 412 (FailedPrecondition)！
+curl -s -w '\nHTTP %{http_code}\n' 'http://127.0.0.1:18081/v1/explore/reviews?page_token=load-old:50'
+```
+
+### 第三步：运行本章包内单元测试 +（可选）与原仓库对齐检查
+
+停掉 `cmd/foundry` 后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./services/foundry-read/...
-go test ./api -run 'TestListFoundryReviews|TestFoundryFactQuote|TestSaveFoundryReviewLabel'
+go test -v ./services/foundry-read/...
+go test -v ./api -run 'TestListFoundryReviews|TestFoundryFactQuote|TestSettleFoundryReviewLabel'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 09 "$LEARN"
 ```
 
-所有单测通过且 `steps.py check 09 "$LEARN"` 匹配！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| `ws_a` 10 个请求全部返回 200 未触发 429 | `foundry-read` 漏调 `r.limit.acquire(req.GetWorkspaceId())` 或 `MaxReadsPerWorkspace` 配额过大 | 检查 `services/foundry-read/read.go` 的 `acquire` 与 `defer release()` |
+| 传入 `page_token=load-old:50` 仍返回 200 | `ListFoundryReviews` 未比对 `tokenLoad != load.ID` | 检查 `api/reviews.go` 中令牌解析段 |
+| `go test ./api` 报 `no tests to run` | `SettleFoundryReviewLabel` 测试函数名拼写差异 | 直接运行 `go test -v ./api -run 'TestListFoundryReviews|TestFoundryFactQuote'` |
 
 **新的症状出现了**：现在内部探索和审核都打通了，但业务系统、外部 AI Agent（Claude Code / Cursor / 自研 Bot）和对外看板需要稳定召回图谱里的知识——怎么跑多步 `Ask` 并防运行期间权限被撤回？HTTP Ask 怎么做到 25 秒长轮询 `200`/`202` + 断网重传不重复扣费？本地端口怎么防 DNS Rebinding？对外公开看板怎么彻底脱敏内部 ID 和过滤条件？第 10 章，我们打通**业务层召回与外部集成**！

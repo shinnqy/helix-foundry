@@ -264,17 +264,289 @@ import Note from './Note'\nNorthwind 承诺 {5000} 美元抵扣。
 - Agent 读到干净文本，不会把 `import Note` 抽成实体；
 - 报出的引文偏移区间精确落在 `"Northwind"` 与 `"美元抵扣"` 上，回到原始 `.mdx` 1 字节不偏！
 
-## 4.6 本章验收
+## 4.6 接入第 2 章骨架：给 `cmd/foundry` 挂上文件推断与文档读取端点
+
+现在我们把本章写的 `filesource`（含 `budgetReader` 和 `join` 类型格）、`document.BlankMDX` 与 `document/read.PDFs`（真实 WASM PDFium）直接插进你的 `backend/cmd/foundry/main.go`，让 `cmd/foundry` 新增两个可直接 `curl` 的 HTTP 端点：
+- `POST /v1/files/infer?name=xxx.csv.gz&max_decompressed=4096`：把上传的原始文件落到 `-data-dir` 临时文件，调用两遍 `filesource.Scan` + `schema.Rows`，实时返回推断出的每列类型格（`integer` / `float` / `string`）、主键与行数；一旦解压字节超过预算立刻熔断报错。
+- `POST /v1/documents/read?kind=mdx|pdf`：对 `.mdx` 运行 `document.BlankMDX` 并返回字节长度前后对比与脱壳文本；对 `.pdf` 用真实 WASM `docread.PDFs.Text` 提取文本、页数与不可读原因（`ScannedPDF` 等）。
+
+### 1. 追加 import 与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 锚点前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"strconv"
+
+	"github.com/helixdb/helix-foundry/backend/document"
+	docread "github.com/helixdb/helix-foundry/backend/document/read"
+	"github.com/helixdb/helix-foundry/backend/filesource"
+```
+
+在 `// +guide:routes` 锚点前挂载本章路由：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh04Documents(apiMux, *dataDir)
+```
+
+### 2. 追加处理器实现
+
+在 `// +guide:handlers` 锚点前追加 `registerCh04Documents`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+func registerCh04Documents(mux *http.ServeMux, dataDir string) {
+	pdfs := &docread.PDFs{
+		PDFium: docread.NewPDFium(docread.PDFMemoryLimit),
+		Limits: docread.PDFLimits{MaxPages: 200, MaxTextBytes: 1 << 20},
+	}
+
+	mux.HandleFunc("POST /v1/files/infer", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			name = "upload.csv"
+		}
+		format, ok := filesource.FormatOf(name)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported file extension: " + name})
+			return
+		}
+		lim := filesource.DefaultLimits
+		if rawMax := r.URL.Query().Get("max_decompressed"); rawMax != "" {
+			n, err := strconv.ParseInt(rawMax, 10, 64)
+			if err != nil || n <= 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid max_decompressed"})
+				return
+			}
+			lim.MaxDecompressedBytes = n
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		tmp, err := os.CreateTemp(dataDir, "infer-*")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		tmpPath := tmp.Name()
+		defer os.Remove(tmpPath)
+		if _, err := io.Copy(tmp, r.Body); err != nil {
+			_ = tmp.Close()
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		_ = tmp.Close()
+
+		schema, err := filesource.Scan(r.Context(), []filesource.File{{Path: tmpPath, Name: name, Format: format}}, lim)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		rows := 0
+		for _, rerr := range schema.Rows(r.Context()) {
+			if rerr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": rerr.Error()})
+				return
+			}
+			rows++
+		}
+		type colOut struct {
+			Name     string `json:"name"`
+			Type     string `json:"type"`
+			Nullable bool   `json:"nullable"`
+		}
+		cols := make([]colOut, 0, len(schema.Columns()))
+		for _, c := range schema.Columns() {
+			cols = append(cols, colOut{Name: c.Name, Type: c.Type.String(), Nullable: c.Nullable})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"columns":     cols,
+			"primary_key": schema.PrimaryKey(),
+			"row_count":   rows,
+		})
+	})
+
+	mux.HandleFunc("POST /v1/documents/read", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		kind := r.URL.Query().Get("kind")
+		if kind == "" {
+			kind = "mdx"
+		}
+		switch kind {
+		case "mdx":
+			blanked := document.BlankMDX(raw)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"raw_bytes":     len(raw),
+				"blanked_bytes": len(blanked),
+				"equal_length":  len(raw) == len(blanked),
+				"blanked_text":  string(blanked),
+			})
+		case "pdf":
+			ctx := r.Context()
+			if rawTimeout := r.URL.Query().Get("timeout"); rawTimeout != "" {
+				d, err := time.ParseDuration(rawTimeout)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid timeout"})
+					return
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, d)
+				defer cancel()
+			}
+			text, pages, bad, err := pdfs.Text(ctx, raw)
+			if err != nil {
+				writeJSON(w, http.StatusRequestTimeout, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pages":      pages,
+				"text":       text,
+				"unreadable": bad,
+			})
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind must be mdx or pdf"})
+		}
+	})
+}
+```
+
+## 4.7 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑验证）
+
+### 第一步：启动你自己的 `cmd/foundry`
+
+```bash
+cd "$LEARN/backend"
+go run ./cmd/foundry -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083 -data-dir /tmp/foundry-ch04
+```
+
+### 第二步：另开终端，逐项验证本章 4 个核心工程问题
+
+1. **验证 `join` 类型格精确提升（`integer` → `float` → `string`，以及 `nullable` 识别）**
+
+```bash
+printf 'id,amount,note\n1,100,ok\n2,25.5,\n3,TBD,done\n' | \
+  curl -sf -X POST 'http://127.0.0.1:18081/v1/files/infer?name=orders.csv' --data-binary @-
+echo
+```
+
+预期输出中：`id` 为 `integer`、`amount` 依次见了 `100`（integer）→ `25.5`（float）→ `TBD`（string）最终提升为 `string`、`note` 的 `nullable` 为 `true`、`primary_key` 自动识别为 `["id"]`、`row_count` 为 `3`！
+
+再试一个只含整数和浮点数的文件，确认 `integer + float` 稳定收束为 `float` 而非退化成 `string`：
+
+```bash
+printf 'id,amount\n1,100\n2,25.5\n' | \
+  curl -sf -X POST 'http://127.0.0.1:18081/v1/files/infer?name=prices.csv' --data-binary @-
+echo
+# 预期：amount 的 type 为 "float"
+```
+
+2. **验证 `budgetReader` 拦截 Gzip 解压缩炸弹（硬字节上限熔断）**
+
+用一行 Python 生成一个压缩前 ~100 KiB、压缩后仅几百字节的高压缩比 `.csv.gz`，并用 `max_decompressed=4096`（4 KiB 预算）打过去：
+
+```bash
+python3 -c 'import gzip, sys; sys.stdout.buffer.write(gzip.compress(b"id,pad\n" + b"1," + b"A"*100000 + b"\n"))' | \
+  curl -s -w '\nHTTP %{http_code}\n' -X POST 'http://127.0.0.1:18081/v1/files/infer?name=bomb.csv.gz&max_decompressed=4096' --data-binary @-
+```
+
+预期输出：**`HTTP 400`**，错误信息明确指出解压数据超过预算上限，进程内存毫发无损！
+
+3. **验证 `document.BlankMDX` 等长替换（JSX/import 被抹空，字节偏移 1 字节不差）**
+
+```bash
+printf "import Note from './Note'\n\nNorthwind 承诺 {5000} 美元抵扣。\n" | \
+  curl -sf -X POST 'http://127.0.0.1:18081/v1/documents/read?kind=mdx' --data-binary @-
+echo
+```
+
+预期输出：`"equal_length":true`（`raw_bytes` 与 `blanked_bytes` 完全相等），且 `blanked_text` 中 `import Note from './Note'` 和 `{5000}` 被等长空格替换，中文正文 `"Northwind 承诺"` 与 `"美元抵扣。"` 的字节位置纹丝不动！
+
+4. **验证真实 WASM PDFium：正常文本提取 + 无文本层扫描件拦截（`ScannedPDF`）**
+
+用 Python 在内存中直接拼一份最小合法单页 PDF（带文本 `Hello Helix`）和一份空白页 PDF（模拟无文本层扫描件），不依赖任何外部样本文件：
+
+```bash
+python3 - <<'PY' | curl -sf -X POST 'http://127.0.0.1:18081/v1/documents/read?kind=pdf' --data-binary @-
+import sys
+def make_pdf(content: bytes) -> bytes:
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(content)} >> stream\n".encode() + content + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offs = [0]
+    for o in objs:
+        offs.append(len(out))
+        out.extend(o)
+    xref = len(out)
+    out.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+    for off in offs[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer << /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(out)
+sys.stdout.buffer.write(make_pdf(b"BT /F1 18 Tf 20 100 Td (Hello Helix Foundry) Tj ET"))
+PY
+echo
+# 预期：{"pages":1,"text":"Hello Helix Foundry","unreadable":null}
+```
+
+再把 `content` 换成空串（模拟纯扫描图像、无文本层 PDF）：
+
+```bash
+python3 - <<'PY' | curl -sf -X POST 'http://127.0.0.1:18081/v1/documents/read?kind=pdf' --data-binary @-
+import sys
+objs = [
+    b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+    b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+    b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] >> endobj\n",
+]
+out = bytearray(b"%PDF-1.4\n")
+offs = [0]
+for o in objs:
+    offs.append(len(out)); out.extend(o)
+xref = len(out)
+out.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+for off in offs[1:]:
+    out.extend(f"{off:010d} 00000 n \n".encode())
+out.extend(f"trailer << /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+sys.stdout.buffer.write(bytes(out))
+PY
+echo
+# 预期：unreadable.Message 包含 "Scanned PDF: no text to read"
+```
+
+### 第三步：运行本章包内单元测试 +（可选）与原仓库对齐检查
+
+停掉 `cmd/foundry`（`Ctrl-C`）后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./filesource -run 'TestBudget|TestSchema|TestLayout'
-go test ./document -run 'TestBlankMDX'
-go test ./document/read -run 'TestPDF'
+go test -v ./filesource -run 'TestBudget|TestSchema|TestLayout'
+go test -v ./document -run 'TestBlankMDX'
+go test -v ./document/read -run 'TestPDF'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 04 "$LEARN"
 ```
 
-看到 `filesource`（含预算与类型格测试）、`document`（含 `BlankMDX` 保长测试）和 `document/read`（含真实 WASM PDFium 提取测试）全部通过，且 `steps.py check 04 "$LEARN"` 匹配，第 4 章验收完成！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| 首次调 `kind=pdf` 耗时 1–2 秒 | `wazero` 首次编译内置 PDFium WebAssembly 模块（之后通过 `sync.Once` 复用） | 再次请求会在几十毫秒内返回 |
+| `BlankMDX` 返回 `equal_length: false` | 替换逻辑用了 `strings.ReplaceAll` 或漏算多字节 UTF-8 长度 | 检查 `BlankMDX` 是否逐字节替换为 `0x20` 并保留 `\n` |
+| `bomb.csv.gz` 返回 200 而非 400 | `budgetReader` 未按解压后字节扣减预算，或未传递 `MaxDecompressedBytes` | 检查 `budgetReader.Read` 的 `left` 扣减和 `exhausted()` |
 
 **新的症状出现了**：现在多源同步表和非结构化文档都已经变成干净可靠的 S3 输入，但它们仍是各自为政的物理字段。业务怎么精确定义实体（有主键 vs 按名称）、强类型属性、关系、Datalog 规则与约束、表映射、文档抽取路由，并安全管理不可变版本？第 5 章，我们进入 **Ontology 建模全解**！

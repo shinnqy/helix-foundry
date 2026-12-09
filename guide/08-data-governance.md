@@ -436,17 +436,228 @@ func (p Part) Holds(before Part) bool {
 - **`h.Decisions` 循环（第 339–352 行）**：检查每一条属性冲突决策的来源文档集 `d.Sets`——只要没有记录来源或授权没覆盖全部来源文档集，就把 `(d.Type, d.Prop)` 塞进 `out.Withheld`！Ontology Agent 收到 `Visibility.Withheld` 后会在图谱读取时把该属性完全遮蔽！
 - **`p.Holds(before)`**：用于第 10 章 `AskWorker` 的**运行期撤权复验**——注意 `withheld` 的子集方向刚好和 `tables`/`documents` 相反：**如果现在需要扣留的属性比提问开始时多出了任何一项（权限变窄了），`Holds` 立刻返回 `false`**，提问结果当场作废！
 
-## 8.6 本章验收
+## 8.6 接入第 2 章骨架：给 `cmd/foundry` 挂上数据治理三大接口
+
+现在我们把本章手写的 3 套治理核心逻辑直接插进你的 `cmd/foundry/main.go`，暴露 3 个可直接 `curl` 验证的端点：
+- `POST /v1/automations/plan`：调用 `automation.ParseSpec`，返回 `topological` 拓扑排序结果，并精准区分**有环节点**与**孤立不可达节点**；
+- `POST /v1/access/visibility`：调用 `access.NewGrants`、`Grants.Part` 与 `Part.Holds`，实时演练受限成员未授权合同的冲突属性自动进入 `Withheld` 遮蔽列表，以及**运行期撤权后 `holds: false`**；
+- `POST /v1/heal/evaluate`：调用 `model.FoundryHealFinding.Next`，实证自愈发现 `3→5` 保持 `dismissed`、`3→6`（2 倍翻番）或新拼写立刻重新浮出为 `open`！
+
+### 1. 追加 import 与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"github.com/helixdb/helix-foundry/backend/access"
+	"github.com/helixdb/helix-foundry/backend/automation"
+```
+
+在 `// +guide:routes` 前挂载本章路由：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh08Governance(apiMux)
+```
+
+### 2. 追加处理器实现
+
+在 `// +guide:handlers` 前追加 `registerCh08Governance`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+func registerCh08Governance(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/automations/plan", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		spec, err := automation.ParseSpec(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":      true,
+			"trigger_id": spec.TriggerID(),
+			"order":      spec.Order(),
+		})
+	})
+
+	mux.HandleFunc("POST /v1/access/visibility", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			GrantedSets     []string `json:"granted_sets"`
+			AfterRevokeSets []string `json:"after_revoke_sets"`
+			TableConnector  string   `json:"table_connector"`
+			TableName       string   `json:"table_name"`
+			DocID           string   `json:"doc_id"`
+			DocSet          string   `json:"doc_set"`
+			DecisionProp    string   `json:"decision_prop"`
+			DecisionSets    []string `json:"decision_sets"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		buildGrants := func(sets []string) access.Grants {
+			var ts []access.Target
+			if req.TableConnector != "" {
+				ts = append(ts, access.TableTarget(req.TableConnector, req.TableName))
+			}
+			for _, s := range sets {
+				ts = append(ts, access.DocumentSetTarget(s))
+			}
+			return access.NewGrants(ts)
+		}
+		var decSets []access.SetRef
+		for _, s := range req.DecisionSets {
+			decSets = append(decSets, access.SetRef{SetID: s})
+		}
+		h := access.Holdings{
+			Tables:    []access.TableRef{{ConnectorID: req.TableConnector, Table: req.TableName}},
+			Documents: []access.DocumentRef{{ID: req.DocID, Set: access.SetRef{SetID: req.DocSet}}},
+			Decisions: []access.PropDecision{{Type: "Account", Prop: req.DecisionProp, Recorded: true, Sets: decSets}},
+		}
+		before := buildGrants(req.GrantedSets).Part(h)
+		after := buildGrants(req.AfterRevokeSets).Part(h)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"before_withheld": before.Withheld,
+			"after_withheld":  after.Withheld,
+			"holds":           after.Holds(before),
+		})
+	})
+
+	mux.HandleFunc("POST /v1/heal/evaluate", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			DismissedSupport   int64    `json:"dismissed_support"`
+			DismissedSpellings []string `json:"dismissed_spellings"`
+			SeenSupport        int64    `json:"seen_support"`
+			SeenSpellings      []string `json:"seen_spellings"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		storedPayload, _ := json.Marshal(map[string]any{"signal": map[string]any{"spellings": req.DismissedSpellings}})
+		seenPayload, _ := json.Marshal(map[string]any{"signal": map[string]any{"spellings": req.SeenSpellings}})
+		stored := &model.FoundryHealFinding{
+			OntologyID: "ont_demo", Fingerprint: "alias:Customer:globex", Kind: "alias", Status: model.FoundryHealDismissed,
+			Support: req.DismissedSupport, Finding: storedPayload,
+			Dismissal: &model.FoundryHealDismissal{ByUserID: "usr_demo", Support: req.DismissedSupport},
+		}
+		next := stored.Next(model.FoundryHealSeen{
+			Fingerprint: "alias:Customer:globex", Kind: "alias", Support: req.SeenSupport, Finding: seenPayload,
+		}, "load_2", "ver_1")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  next.Status,
+			"support": next.Support,
+		})
+	})
+}
+```
+
+## 8.7 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑验证）
+
+### 第一步：启动你自己的 `cmd/foundry`
+
+```bash
+cd "$LEARN/backend"
+go run ./cmd/foundry -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083
+```
+
+### 第二步：另开终端，逐项验证本章 3 个核心治理闭环
+
+1. **验证 `automation.topological`：合法工作流拓扑排序 + 环检测 + 孤立节点拒绝**
+
+```bash
+# 1a) 合法 3 步工作流（trigger → action → notify）：应返回 valid=true, order=["start","sync","mail"]
+curl -sf -X POST http://127.0.0.1:18081/v1/automations/plan \
+  -H 'Content-Type: application/json' \
+  -d '{"v":1,"nodes":[
+    {"id":"start","kind":"trigger","config":{"kind":"schedule","every":"week","weekday":"monday","at":"09:00","time_zone":"UTC"},"position":{"x":0,"y":0}},
+    {"id":"sync","kind":"action","config":{"operation":"sync_connector","connector_id":"01STRIPE"},"position":{"x":100,"y":0}},
+    {"id":"mail","kind":"notify","config":{"message":"Done"},"position":{"x":200,"y":0}}
+  ],"edges":[{"from":"start","to":"sync"},{"from":"sync","to":"mail"}]}'
+echo
+
+# 1b) 故意加上回边 mail → sync 制造死循环：应返回 HTTP 400 且错误信息点名 "in a cycle"！
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/automations/plan \
+  -H 'Content-Type: application/json' \
+  -d '{"v":1,"nodes":[
+    {"id":"start","kind":"trigger","config":{"kind":"schedule","every":"week","weekday":"monday","at":"09:00","time_zone":"UTC"},"position":{"x":0,"y":0}},
+    {"id":"sync","kind":"action","config":{"operation":"sync_connector","connector_id":"01STRIPE"},"position":{"x":100,"y":0}},
+    {"id":"mail","kind":"notify","config":{"message":"Done"},"position":{"x":200,"y":0}}
+  ],"edges":[{"from":"start","to":"sync"},{"from":"sync","to":"mail"},{"from":"mail","to":"sync"}]}'
+```
+
+2. **验证 `access.Grants.Part` 与 `Part.Holds`：机密合同冲突属性遮蔽 + 运行期撤权感知**
+
+```bash
+# 场景：Account.notice_days 决策依赖 ["set_public","set_secret"]。
+# - 查询开始时成员同时有 set_public 与 set_secret（before_withheld 为空）；
+# - 查询途中管理员撤掉了 set_secret（after_revoke_sets 仅剩 ["set_public"]）！
+curl -sf -X POST http://127.0.0.1:18081/v1/access/visibility \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "granted_sets": ["set_public", "set_secret"],
+    "after_revoke_sets": ["set_public"],
+    "table_connector": "conn_1",
+    "table_name": "accounts",
+    "doc_id": "doc_1",
+    "doc_set": "set_public",
+    "decision_prop": "notice_days",
+    "decision_sets": ["set_public", "set_secret"]
+  }'
+echo
+# 预期：before_withheld=null, after_withheld=[{"Type":"Account","Prop":"notice_days"}], holds=false!
+```
+
+3. **验证 `FoundryHealFinding.Next`：聪明忽略（`3→5` 保持忽略，`3→6` 翻倍重新浮出，新拼写重新浮出）**
+
+```bash
+# 3a) 支撑量 3 → 5（未满 2 倍）且无新拼写：保持 dismissed！
+curl -sf -X POST http://127.0.0.1:18081/v1/heal/evaluate \
+  -H 'Content-Type: application/json' \
+  -d '{"dismissed_support":3,"dismissed_spellings":["Globex"],"seen_support":5,"seen_spellings":["Globex"]}'
+echo
+
+# 3b) 支撑量 3 → 6（达到 2 倍阈值）：重新浮出为 open！
+curl -sf -X POST http://127.0.0.1:18081/v1/heal/evaluate \
+  -H 'Content-Type: application/json' \
+  -d '{"dismissed_support":3,"dismissed_spellings":["Globex"],"seen_support":6,"seen_spellings":["Globex"]}'
+echo
+
+# 3c) 支撑量仍是 4，但出现新拼写 "Globexx"：立刻重新浮出为 open！
+curl -sf -X POST http://127.0.0.1:18081/v1/heal/evaluate \
+  -H 'Content-Type: application/json' \
+  -d '{"dismissed_support":3,"dismissed_spellings":["Globex"],"seen_support":4,"seen_spellings":["Globex","Globexx"]}'
+echo
+```
+
+### 第三步：运行本章包内单元测试 +（可选）与原仓库对齐检查
+
+停掉 `cmd/foundry` 后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./automation/...
-go test ./access -run 'TestGrants|TestPart'
-go test ./store/model -run 'TestFoundryHeal'
+go test -v ./automation/...
+go test -v ./access -run 'TestGrants|TestPart'
+go test -v ./store/model -run 'TestFoundryHeal'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 08 "$LEARN"
 ```
 
-所有治理单测绿灯且 `steps.py check 08 "$LEARN"` 通过！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| 撤权后 `holds` 仍返回 `true` | `Part.Holds` 里 `withheld` 的子集方向写反了（新 `withheld` 必须是旧 `withheld` 的子集，而不是反过来！） | 检查 `access/grants.go` 中 `Part.Holds` |
+| `3 → 6` 未重新浮出为 `open` | 阈值写成了严格大于 `>` 而非 `>= 2*stored.Dismissal.Support` | 检查 `store/model/foundry_heal.go` 的 `Next` |
+| 回边测试报错信息写成了孤立节点 | `topological` 漏调 `s.reaches(trigger, n.ID)` 区分环与不可达 | 检查 `automation/spec.go` 的 `topological` |
 
 **新的症状出现了**：治理闭环已经跑起来了，现在业务同学要打开浏览器探索图谱——实时算 Datalog 规则和证明树怎么防止单个工作区把读服务打满？审核列表和引文证据是怎么直接从 HelixDB 查出来的？前端图探索、Records 表格和文档高亮又该怎么直接复用对接这些后端接口？第 9 章，我们打通**图探索后端与前端复用接入**！

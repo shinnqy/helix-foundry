@@ -310,17 +310,257 @@ func Public(answer json.RawMessage) (json.RawMessage, error) {
 - **`PublicQuery` 用白名单结构体 `publicQuery` 过一遍 `Unmarshal → Marshal`**：结构体里故意**不定义** `start.ids`、`start.text` 和 `where` 过滤条件值，反序列化再序列化自动把一切敏感筛选值丢得干干净净，只保留“查了哪些类型、走哪几跳、返回什么聚合”！
 - **`Public` 用 `decoder.UseNumber()`**：防止 64 位整数在 `float64` 中转时丢精度；遍历 `rows` 时把每个 `entityCell` 裁剪成只剩 `{"type", "name"}`（彻底抹掉内部 `id`），并清空 `edges`，最后经过 `cut(out)` 截断超长字符串！
 
-## 10.5 本章验收
+## 10.5 接入第 2 章骨架：把真实 HTTP Ask、DNS Rebinding 护栏与公开看板脱敏挂进 `cmd/foundry`
+
+现在我们把本章手写的 `integration.NewHTTPHandler`（含 `200`/`202` + `Location` + `Retry-After`、显式拒绝 `HEAD`、`Idempotency-Key` 幂等校验）、本机 Host DNS Rebinding 白名单护栏以及 `dashboard.PublicQuery`/`dashboard.Public` 公开快照脱敏全部挂进你的 `cmd/foundry`！
+
+### 1. 追加 import 与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"google.golang.org/protobuf/proto"
+
+	"github.com/helixdb/helix-foundry/backend/dashboard"
+	"github.com/helixdb/helix-foundry/backend/integration"
+```
+
+在 `// +guide:routes` 前挂载本章路由：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh10Recall(apiMux)
+```
+
+### 2. 追加处理器实现
+
+在 `// +guide:handlers` 前追加 `labAskBackend` 与 `registerCh10Recall`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+type labAskBackend struct {
+	foundryv1.FoundryServiceClient
+	mu        sync.Mutex
+	byToken   map[string]*foundryv1.FoundryQuestion
+	byID      map[string]*foundryv1.FoundryQuestion
+	askCalls  int
+}
+
+func (b *labAskBackend) AskFoundryQuestion(_ context.Context, req *foundryv1.AskFoundryQuestionRequest, _ ...grpc.CallOption) (*foundryv1.FoundryQuestionResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	qText := strings.TrimSpace(req.GetQuestion())
+	if prev, ok := b.byToken[req.GetClientToken()]; ok && req.GetClientToken() != "" {
+		if prev.GetQuestion() != qText {
+			return nil, status.Error(codes.InvalidArgument, "client_token was already used for another question")
+		}
+		return &foundryv1.FoundryQuestionResponse{Question: proto.Clone(prev).(*foundryv1.FoundryQuestion)}, nil
+	}
+	b.askCalls++
+	qStatus := "answered"
+	if strings.HasPrefix(strings.ToLower(qText), "slow:") {
+		qStatus = "running"
+	}
+	q := &foundryv1.FoundryQuestion{
+		Id:         fmt.Sprintf("q_%02d", b.askCalls),
+		LoadId:     "load-1",
+		Question:   qText,
+		Status:     qStatus,
+		ResultJson: `{"status":"answered","answer":{"blocks":[{"markdown":"Northwind has 3 overdue invoices."}]},"citations":[],"queries":[{"query":{"reads":[]},"output":{"secret":"internal rows"}}]}`,
+	}
+	if req.GetClientToken() != "" {
+		b.byToken[req.GetClientToken()] = q
+	}
+	b.byID[q.Id] = q
+	return &foundryv1.FoundryQuestionResponse{Question: proto.Clone(q).(*foundryv1.FoundryQuestion)}, nil
+}
+
+func (b *labAskBackend) GetFoundryQuestion(_ context.Context, req *foundryv1.GetFoundryQuestionRequest, _ ...grpc.CallOption) (*foundryv1.FoundryQuestionResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	q, ok := b.byID[req.GetId()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "question not found")
+	}
+	return &foundryv1.FoundryQuestionResponse{Question: proto.Clone(q).(*foundryv1.FoundryQuestion)}, nil
+}
+
+func registerCh10Recall(mux *http.ServeMux) {
+	askBackend := &labAskBackend{
+		byToken: map[string]*foundryv1.FoundryQuestion{},
+		byID:    map[string]*foundryv1.FoundryQuestion{},
+	}
+	svc := &integration.Service{
+		Foundry: askBackend,
+		Wait:    150 * time.Millisecond,
+		Polls:   []time.Duration{50 * time.Millisecond},
+	}
+	ident := &integration.Identity{
+		Authorize: func(context.Context, any, integration.Grant, ...string) error { return nil },
+	}
+	allowedHosts := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true, "host.docker.internal": true}
+	httpAsk := integration.NewHTTPHandler(func(r *http.Request, ontologyID string) (integration.HTTPCall, error) {
+		if r.Header.Get("Authorization") != "Bearer lab-ask-token" {
+			return integration.HTTPCall{}, status.Error(codes.Unauthenticated, "missing or invalid token")
+		}
+		if !integration.ValidIDs([]string{ontologyID}) {
+			return integration.HTTPCall{}, integration.FoundryError(status.Error(codes.InvalidArgument, "invalid ontology id"))
+		}
+		return integration.HTTPCall{
+			Context: r.Context(), Service: svc, Identity: ident,
+			WorkspaceID: "ws_a", Caller: "lab-caller",
+		}, nil
+	})
+	guardedAsk := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if !allowedHosts[strings.ToLower(host)] {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "host not allowed (DNS rebinding guard)", "host": r.Host})
+			return
+		}
+		httpAsk.ServeHTTP(w, r)
+	})
+	// 与第 5 章 /v1/ontologies/{id}/current 保持同一路径通配符名 {id}，避免 Go 1.22 ServeMux 冲突
+	mux.Handle("/v1/ontologies/{id}/ask", guardedAsk)
+	mux.Handle("/v1/ontologies/{id}/questions/{questionId}", guardedAsk)
+
+	mux.HandleFunc("POST /v1/dashboards/public-preview", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query  json.RawMessage `json:"query"`
+			Answer json.RawMessage `json:"answer"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		pubQuery, err := dashboard.PublicQuery(req.Query)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"stage": "query", "error": err.Error()})
+			return
+		}
+		pubAnswer, err := dashboard.Public(req.Answer)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"stage": "answer", "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"public_query":  json.RawMessage(pubQuery),
+			"public_answer": json.RawMessage(pubAnswer),
+		})
+	})
+}
+```
+
+## 10.6 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑验证）
+
+### 第一步：启动你自己的 `cmd/foundry`
+
+```bash
+cd "$LEARN/backend"
+go run ./cmd/foundry -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083
+```
+
+### 第二步：另开终端，逐项验证本章 4 个核心工程问题
+
+1. **验证 HTTP Ask 同步完成（`200 OK`）+ 幂等重放（相同 `Idempotency-Key` 不同问题被拦）**
+
+```bash
+# 1a) 正常提问带 Idempotency-Key：应返回 HTTP 200 及完整答案（同时 output 里的内部行数据已被 WithoutOutputs 剥离！）
+curl -i -s -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/ask \
+  -H 'Authorization: Bearer lab-ask-token' \
+  -H 'Idempotency-Key: req-uuid-001' \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"How many overdue invoices does Northwind have?"}'
+
+# 1b) 复用同一个 Idempotency-Key 但改了问题文本：应返回 HTTP 400 拦截！
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/ask \
+  -H 'Authorization: Bearer lab-ask-token' \
+  -H 'Idempotency-Key: req-uuid-001' \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"A completely different question"}'
+```
+
+2. **验证长轮询 `202 Accepted` + `Location` + `Retry-After` 以及显式拒绝 `HEAD`（`405`）**
+
+```bash
+# 2a) 以 "slow:" 开头触发长轮询未完（注意必须带 Idempotency-Key）：应返回 HTTP 202 Accepted、Location 与 Retry-After: 1！
+curl -i -s -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/ask \
+  -H 'Authorization: Bearer lab-ask-token' \
+  -H 'Idempotency-Key: req-slow-001' \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"slow: Deep cross-year revenue audit"}'
+
+# 2b) 对轮询端点发 HEAD 请求：应立刻返回 HTTP 405 Method Not Allowed（绝不触发查库！）
+curl -s -I http://127.0.0.1:18081/v1/ontologies/ont_1/questions/q_01 \
+  -H 'Authorization: Bearer lab-ask-token'
+```
+
+3. **验证本机端口 DNS Rebinding 护栏（伪造 `Host: evil.attacker.com` 被 `403` 拦截！）**
+
+```bash
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/ask \
+  -H 'Host: evil.attacker.com' \
+  -H 'Authorization: Bearer lab-ask-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"Steal my local graph"}'
+# 预期：HTTP 403 Forbidden（DNS rebinding guard）
+```
+
+4. **验证 `dashboard.PublicQuery` + `dashboard.Public` 公开看板彻底脱敏（抹掉 `where`/`ids`/`edges` 且保留 64 位整数精度）**
+
+```bash
+curl -sf -X POST http://127.0.0.1:18081/v1/dashboards/public-preview \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": {
+      "start": {"type": "Customer", "ids": ["secret_cust_99"], "where": [{"prop": "email", "eq": "ceo@northwind.io"}]},
+      "steps": [{"link": "signed", "where": [{"prop": "value", "gt": 50000}]}],
+      "return": [{"var": "c", "prop": "name"}]
+    },
+    "answer": {
+      "kind": "rows",
+      "rows": [{
+        "cells": [
+          {"type": "Customer", "id": "internal_node_8842", "name": "Northwind"},
+          9007199254740993
+        ],
+        "edges": [{"from": "internal_node_8842", "to": "internal_node_9901"}]
+      }]
+    }
+  }'
+echo
+```
+
+预期输出中：
+- `public_query` 里**彻底消失了** `"secret_cust_99"`、`"ceo@northwind.io"` 和 `where` 条件；
+- `public_answer` 里实体单元格被裁剪为 `{"name":"Northwind","type":"Customer"}`（抹掉了 `"internal_node_8842"`），`edges` 被清空为 `[]`，且 `9007199254740993`（超出 IEEE-754 float64 精度的 64 位整数）**一字不差完整保留**！
+
+### 第三步：运行本章包内单元测试 +（可选）与原仓库对齐检查
+
+停掉 `cmd/foundry` 后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./dashboard/...
-go test ./integration -run 'TestHTTP'
-go test ./workers/foundry-ask-worker -run 'TestAnswer|TestGranteeQuestions'
+go test -v ./dashboard/...
+go test -v ./integration -run 'TestHTTP'
+go test -v ./workers/foundry-ask-worker -run 'TestAnswer|TestGranteeQuestions'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 10 "$LEARN"
 ```
 
-所有单测绿灯且 `steps.py check 10 "$LEARN"` 通过！
+### 常见排障
 
-**最后一个核心症状出现了**：从接入、建本体、写图库、数据治理、图探索到业务层多出口召回全部跑通了！最后还差两步：怎么科学评测（用例裁判、价值漏斗、模型活体探针、实景图规则干跑），以及如何把第 2 章的最小骨架正式升级为装配全部子系统的生产 `cmd/foundry`？第 11 章，我们一口气完成**六层评测体系与完整后端单进程总装**！
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| `9007199254740993` 在输出里变成了 `9007199254740992` | `dashboard.Public` 用了 `json.Unmarshal` 而非 `decoder.UseNumber()` | 检查 `dashboard/snapshot.go` 是否调用了 `decoder.UseNumber()` |
+| `HEAD /v1/ontologies/ont_1/questions/q_01` 返回了 200 | `serveHTTP` 漏了 `if r.Method == http.MethodHead` 分支 | 检查 `integration/http.go` 的 `serveHTTP` |
+| `public_query` 里还残留了 `where` 条件 | `publicQuery` 结构体多定义了 `Where` 字段 | 检查 `dashboard/snapshot.go` 的 `publicQuery` 白名单字段 |
+
+**最后一个核心症状出现了**：从接入、建本体、写图库、数据治理、图探索到业务层多出口召回全部跑通了！最后还差两步：怎么科学评测（用例裁判、价值漏斗、模型活体探针、实景图规则干跑），以及如何把第 2–10 章演进的最小骨架正式升级为装配全部子系统的生产 `cmd/foundry`？第 11 章，我们一口气完成**六层评测体系与完整后端单进程总装**！

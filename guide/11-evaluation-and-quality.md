@@ -682,16 +682,67 @@ func serve(ctx context.Context, logger *slog.Logger, probes *probes, healthLn ne
 - **健康/指标监听独立隔离**：`/healthz`、`/readyz`、`/metrics` 挂在独立的 `healthLn`（`127.0.0.1:8083`），绝不暴露在面向外部 Agent 的 `8081` 端口上。
 - **`for i := len(parts) - 1; i >= 0; i--` 逆序关闭**：先把所有后台 Worker 停干净（让在途同步/加载优雅退回队列），再停 `foundry-read`，最后停 `parts[0]` 前端！
 
-## 11.7 本章验收
+## 11.7 本章验收（运行你亲手总装的生产级 `cmd/foundry`！）
+
+从第 2 章一路演进到第 10 章的学习版 `cmd/foundry/main.go`，在本章运行 `steps.py support 11 "$LEARN"` 并手写完 `main`/`run`/`openDB`/`serve` 后，已正式升级为**原项目的完整生产总装二进制 `cmd/foundry`**！我们分三步在 `$LEARN` 中独立验收：
+
+### 第一步：实测生产 `cmd/foundry` 的离线密钥初始化与幂等防覆盖（`init-secrets`）
+
+```bash
+cd "$LEARN/backend"
+go build -o /tmp/foundry-prod ./cmd/foundry
+
+# 1) 首次运行 init-secrets：离线生成 4 个 0400 密钥文件（site-token / s3-secret / mysql-password / connector-key）
+rm -rf /tmp/foundry-sec
+/tmp/foundry-prod init-secrets --dir /tmp/foundry-sec
+ls -la /tmp/foundry-sec
+KEY1=$(cat /tmp/foundry-sec/connector-key)
+
+# 2) 故意传入不同的环境变量再跑一次：必须打印 "kept the stored secret" 且 connector-key 纹丝不动！
+FOUNDRY_CONNECTOR_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+  /tmp/foundry-prod init-secrets --dir /tmp/foundry-sec
+KEY2=$(cat /tmp/foundry-sec/connector-key)
+test "$KEY1" = "$KEY2" && echo "IDEMPOTENT OK: connector-key preserved!"
+
+# 3) 验证非法子命令返回退出码 2
+/tmp/foundry-prod unknown-cmd; echo "UNKNOWN CMD EXIT: $?"
+rm -rf /tmp/foundry-sec /tmp/foundry-prod
+```
+
+预期输出：
+- 第一次生成 4 个权限为 `-r--------`（`0400`）的文件；
+- 第二次打印 `WARN kept the stored secret; the variable that differs from it is ignored`，且 `IDEMPOTENT OK: connector-key preserved!`；
+- 非法子命令立即打印 `foundry: unknown command "unknown-cmd"` 并返回退出码 `2`。
+
+### 第二步：验证四层评测实现与生产总装单测
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./workers/foundry-ask-worker -run 'TestAssess|TestProbe'
-go test ./workers/foundry-ontology-worker -run 'TestRevise'
-go test ./api -run 'TestWorkflowInsights'
-go test ./cmd/foundry -run 'TestServe|TestInitSecrets|TestBakedConfig'
+go test -v ./workers/foundry-ask-worker -run 'TestAssess|TestProbe'
+go test -v ./workers/foundry-ontology-worker -run 'TestRevise'
+go test -v ./api -run 'TestWorkflowInsights'
+go test -v ./cmd/foundry -run 'TestServe|TestInitSecrets|TestBakedConfig'
+```
+
+重点观察这 4 组测试真实跑通了什么：
+- **`TestAssess` & `TestProbe`**：LLM-as-a-Judge 用例评估重试状态机，以及 5 角色（Draft/Extract/Ask/Agent/Heal）活体探针；
+- **`TestRevise`**：实景图规则干跑预览（`DryRun` 不写定义、违规自动 `ReviseRefused`）；
+- **`TestWorkflowInsights`**：5 阶段价值漏斗统计；
+- **`TestServe` & `TestInitSecrets` & `TestBakedConfig`**：真实验证 `serve()` 逆序关闭组件顺序、健康端口独立隔离、以及 `init-secrets` 权限与防覆盖。
+
+### 第三步：（可选）与原仓库逐字节对齐检查
+
+```bash
 python3 "$UPSTREAM/guide/tools/steps.py" check 11 "$LEARN"
 ```
 
-至此，全部 **60 个核心后端生产函数（2,447 行真实源码）** 已经全部手写填回并通过编译与单测，整个 `backend/` 与原项目固定提交逐字节一致！下一章（第 12 章），我们用 `steps.py support 12` 直接复制复用前端与 `agent-host/`，合拢成与原项目固定提交逐字节一致的完整全栈项目，并完成最终整仓验收！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| `steps.py support 11` 后提示冲突或残留旧骨架路由 | 手动编辑了 `cmd/foundry/main.go` 且未让第 11 章接管 | 第 11 章用真实生产 `cmd/foundry/*` 整体替换第 2–10 章演进的 `cmd/foundry/main.go`，确保只保留 `main` 等 4 处实现 |
+| `TestServe` 报关闭顺序不符 | `serve()` 里循环写成了正序 `0 → len-1` | 必须逆序 `for i := len(parts) - 1; i >= 0; i--`（先停 Worker，最后停前端） |
+| `openDB` 连真实 MySQL 后续约误报 `lease lost` | 漏设 `mc.ClientFoundRows = true` | 检查 `cmd/foundry/run.go` 中 `openDB` |
+
+至此，全部 **60 个核心后端生产函数（2,447 行真实源码）** 已经全部手写填回并通过实战验收与单测，整个 `backend/` 与原项目固定提交逐字节一致！下一章（第 12 章），我们用 `steps.py support 12` 直接复制复用前端与 `agent-host/`，合拢成与原项目固定提交逐字节一致的完整全栈项目，并完成最终整仓验收！

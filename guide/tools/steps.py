@@ -33,7 +33,7 @@ PLAN = tomllib.loads((GUIDE / "steps.toml").read_text(encoding="utf-8"))
 REVISION = PLAN["revision"]
 STAGES = PLAN["steps"]
 BLOCK = re.compile(
-    r"^<!-- (write|implement): ([^\n]+) -->\n\n```[^\n]*\n(.*?)^```$",
+    r"^<!-- (write|implement|insert-before): ([^\n]+) -->\n\n```[^\n]*\n(.*?)^```$",
     re.M | re.S,
 )
 
@@ -89,7 +89,14 @@ def collect_chapters(paths):
         whole = {}
         implementations = {}
         implementation_order = []
+        inserts = []
         for kind, name, body in BLOCK.findall(pages[stage].read_text(encoding="utf-8")):
+            if kind == "insert-before":
+                if " :: " not in name:
+                    raise ValueError(f"chapter {stage}: invalid insert-before target {name!r}")
+                target_file, anchor = name.split(" :: ", 1)
+                inserts.append((target_file.strip(), anchor.strip(), body.encode()))
+                continue
             target = whole if kind == "write" else implementations
             if name in target:
                 raise ValueError(f"chapter {stage}: duplicate {name}")
@@ -119,16 +126,25 @@ def collect_chapters(paths):
         for edit in edits[stage]:
             if edit["file"] not in available:
                 raise ValueError(f"chapter {stage}: {edit['file']} has not been introduced")
-        source[stage] = (added, whole, implementations)
+        source[stage] = (added, whole, implementations, inserts)
     return source
 
 
 def snapshot(chapters_data, through):
     files = {}
-    for stage, (added, whole, _) in chapters_data.items():
+    for stage, (added, whole, _, inserts) in chapters_data.items():
         for name in added:
             files[name] = None
         files.update(whole)
+        for name, anchor, body in inserts:
+            current = files.get(name)
+            if current is None:
+                raise ValueError(f"chapter {stage}: insert-before target {name} is not a written file")
+            marker = anchor.encode()
+            pos = current.find(marker)
+            if pos < 0:
+                raise ValueError(f"chapter {stage}: anchor {anchor!r} not found in {name}")
+            files[name] = current[:pos] + body + current[pos:]
         if stage == through:
             return files
     raise ValueError(f"unknown chapter {through}")
@@ -217,14 +233,14 @@ def implement(chapters_data, stage, destination, source_files, *, draft=False):
 def build(chapters_data, stage, destination, *, draft=False, only=None):
     files = snapshot(chapters_data, stage)
     if draft:
-        _, whole, _ = chapters_data[stage]
+        _, whole, _, inserts = chapters_data[stage]
         prior = [number for number in STAGES if number < stage]
         previous = snapshot(chapters_data, prior[-1]) if prior else {}
-        for name in whole:
+        for name in set(whole) | {n for n, _, _ in inserts}:
             if name in previous:
                 files[name] = previous[name]
             else:
-                del files[name]
+                files.pop(name, None)
     if only is not None:
         files = {name: files[name] for name in only if name in files}
 
@@ -241,7 +257,7 @@ def build(chapters_data, stage, destination, *, draft=False, only=None):
 
 
 def chapter_changes(chapters_data, stage):
-    source, whole, _ = chapters_data[stage]
+    source, whole, _, inserts = chapters_data[stage]
     earlier = [number for number in STAGES if number < stage]
     previous = snapshot(chapters_data, earlier[-1]) if earlier else {}
     expiring = {
@@ -251,7 +267,7 @@ def chapter_changes(chapters_data, stage):
     }
     additions = {name for name in source if name not in previous or previous[name] is not None} | expiring
     implementations = {edit["file"] for edit in PLAN.get("edits", []) if edit["chapter"] == stage}
-    return additions, set(whole) | implementations, previous
+    return additions, set(whole) | {n for n, _, _ in inserts} | implementations, previous
 
 
 def support(chapters_data, stage, workspace):

@@ -409,17 +409,251 @@ func (t *Task) renewLease(ctx context.Context, cancel context.CancelFunc, jobID 
 - **`renewCtx, cancelRenew := context.WithDeadline(ctx, deadline)`**：续约本身的超时绝不能超过 `deadline`，防止慢 SQL 把整个 `select` 卡死导致错过 `fence.C`！
 - 返回的 `stop()` 函数同步 `wg.Wait()` 等待心跳 goroutine 完全退出，避免任务结束后还有残留续约去误触数据库。
 
-## 7.9 本章验收
+## 7.9 接入第 2 章骨架：把真实 `graphproxy` 读写安全围栏挂进 `cmd/foundry`
+
+现在我们把本章写的 `helixgateway.Client`、写代理 `graphproxy.Serve`、只读代理 `graphproxy.ServeReadOnly` 与 `ontologyagent.AskingQuery` 全部挂进你的 `cmd/foundry`！
+- 如果你启动了本地 Docker HelixDB（`ghcr.io/helixdb/helixdb:v0.0.16`），传入 `-helix-url http://127.0.0.1:6969` 就会把所有合法请求原样转给真实 HelixDB；
+- 即使没起 Docker，不传 `-helix-url` 时 `cmd/foundry` 会自动在 `127.0.0.1:0` 起一个回显上游桩（回显收到的 `X-Helix-Tenant-ID`、`User-Agent` 和请求体），让你立刻亲手对真实 `graphproxy` 发起**伪造租户头、JSON 重复键走私、只读通道越权写入、以及模拟租约围栏触发断流**等攻防演练！
+
+### 1. 追加 import、命令行参数与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"github.com/helixdb/helix-foundry/backend/graphproxy"
+	"github.com/helixdb/helix-foundry/backend/pkg/helixgateway"
+```
+
+在 `// +guide:flags` 前追加 `-helix-url`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:flags -->
+
+```go
+	helixURL := flags.String("helix-url", "", "HelixDB query URL e.g. http://127.0.0.1:6969/query (optional; defaults to loopback echo)")
+```
+
+在 `// +guide:routes` 前挂载本章路由：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh07GraphProxy(ctx, apiMux, *helixURL)
+```
+
+### 2. 追加处理器实现
+
+在 `// +guide:handlers` 前追加 `registerCh07GraphProxy`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+func registerCh07GraphProxy(ctx context.Context, mux *http.ServeMux, helixURL string) {
+	targetURL := helixURL
+	if targetURL == "" {
+		echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ch07 echo helix listen:", err)
+			os.Exit(1)
+		}
+		echoSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			writeJSON(w, http.StatusOK, map[string]any{
+				"echo_from":  "loopback-helix",
+				"tenant_id":  r.Header.Get("X-Helix-Tenant-ID"),
+				"user_agent": r.Header.Get("User-Agent"),
+				"body_bytes": len(body),
+			})
+		})}
+		go func() { _ = echoSrv.Serve(echoLn) }()
+		targetURL = "http://" + echoLn.Addr().String() + "/query"
+	}
+
+	gw := &helixgateway.Client{
+		HTTP:             helixgateway.NewHTTPClient(5 * time.Second),
+		Keyless:          true,
+		MaxResponseBytes: 4 << 20,
+	}
+	binding := graphproxy.Binding{
+		OntologyID: "ont_demo",
+		TenantID:   "tenant_demo",
+		Endpoint:   targetURL,
+	}
+	var fenceBroken atomic.Bool
+	recheck := func(context.Context) error {
+		if fenceBroken.Load() {
+			return errors.New("ontology deleted or lease fenced")
+		}
+		return nil
+	}
+
+	wp, err := graphproxy.Serve(ctx, binding, gw, recheck, 2*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch07 start write proxy:", err)
+		os.Exit(1)
+	}
+	rp, err := graphproxy.ServeReadOnly(gw, 2*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch07 start read proxy:", err)
+		os.Exit(1)
+	}
+	readTok, err := rp.Register(ctx, binding, nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch07 register read token:", err)
+		os.Exit(1)
+	}
+
+	mux.HandleFunc("GET /v1/graph/proxies", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"write_url":   wp.URL(),
+			"write_token": wp.Token(),
+			"read_url":    rp.URL(),
+			"read_token":  readTok,
+			"tenant_id":   binding.TenantID,
+			"upstream":    targetURL,
+		})
+	})
+
+	mux.HandleFunc("POST /v1/graph/proxy-fence", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Broken bool `json:"broken"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		fenceBroken.Store(req.Broken)
+		writeJSON(w, http.StatusOK, map[string]any{"fence_broken": fenceBroken.Load()})
+	})
+
+	mux.HandleFunc("POST /v1/graph/asking-query", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Load string `json:"load"`
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		q, err := ontologyagent.AskingQuery(req.Load, req.Type, req.Name)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(q)
+	})
+}
+```
+
+## 7.10 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑攻防验证）
+
+### 第一步：启动你自己的 `cmd/foundry`（可选对接真实 Docker HelixDB）
+
+```bash
+# （可选）如果想把查询发给真实 HelixDB 容器，先启动它：
+# docker run -d --rm --name foundry-ch07-helix -p 16969:6969 ghcr.io/helixdb/helixdb:v0.0.16
+
+cd "$LEARN/backend"
+# 不加 -helix-url 使用内置回显桩；若启动了上面的 HelixDB 容器可加 -helix-url http://127.0.0.1:16969/query
+go run ./cmd/foundry -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083
+```
+
+### 第二步：另开终端，亲手对真实 `graphproxy` 发起 5 场安全攻防测试
+
+先向 `cmd/foundry` 取得写代理和只读代理的动态地址与一次性 Token：
+
+```bash
+PROXIES=$(curl -sf http://127.0.0.1:18081/v1/graph/proxies)
+echo "$PROXIES"
+WRITE_URL=$(echo "$PROXIES" | python3 -c 'import json,sys; print(json.load(sys.stdin)["write_url"])')
+WRITE_TOK=$(echo "$PROXIES" | python3 -c 'import json,sys; print(json.load(sys.stdin)["write_token"])')
+READ_URL=$(echo "$PROXIES" | python3 -c 'import json,sys; print(json.load(sys.stdin)["read_url"])')
+READ_TOK=$(echo "$PROXIES" | python3 -c 'import json,sys; print(json.load(sys.stdin)["read_token"])')
+```
+
+1. **攻击 1 — 错误 Token 访问写代理（应返回 `HTTP 401`）**
+
+```bash
+curl -s -w '\nHTTP %{http_code}\n' -X POST "$WRITE_URL/v2/query" \
+  -H 'Authorization: Bearer wrong-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"request_type":"read","query":{}}'
+```
+
+2. **攻击 2 — 携带正确 Token，但试图伪造跨租户请求头 `X-Helix-Tenant-ID`（应返回 `HTTP 400` 拦截！）**
+
+```bash
+curl -s -w '\nHTTP %{http_code}\n' -X POST "$WRITE_URL/v2/query" \
+  -H "Authorization: Bearer $WRITE_TOK" \
+  -H 'X-Helix-Tenant-ID: victim_tenant' \
+  -H 'Content-Type: application/json' \
+  -d '{"request_type":"read","query":{}}'
+```
+
+3. **攻击 3 — 向只读代理发送写请求（应返回 `HTTP 403`）+ JSON 重复键走私（应返回 `HTTP 403`！）**
+
+```bash
+# 3a) 直接发 write：必须被 ReadProxy 拦下（HTTP 403）
+curl -s -w '\nHTTP %{http_code}\n' -X POST "$READ_URL/v2/query" \
+  -H "Authorization: Bearer $READ_TOK" \
+  -H 'Content-Type: application/json' \
+  -d '{"request_type":"write","query":{}}'
+
+# 3b) JSON 重复键走私：前一个键是 "read"、后一个键是 "write"！必须被 ReadProxy 识破并拦下（HTTP 403）！
+curl -s -w '\nHTTP %{http_code}\n' -X POST "$READ_URL/v2/query" \
+  -H "Authorization: Bearer $READ_TOK" \
+  -H 'Content-Type: application/json' \
+  -d '{"request_type":"read","request_type":"write","query":{}}'
+```
+
+4. **正常放行 — 通过 `AskingQuery` 生成 HelixDB v3 AST，经 `ReadProxy` 合法转发（`HTTP 200`）**
+
+```bash
+AST=$(curl -sf -X POST http://127.0.0.1:18081/v1/graph/asking-query \
+  -H 'Content-Type: application/json' \
+  -d '{"load":"load_01","type":"Customer","name":"northwind"}')
+echo "AST: $AST"
+
+# 用 ReadProxy 转发这份合法只读查询（预期 HTTP 200，且由代理自动注入 tenant_id="tenant_demo" 与 User-Agent="helix-foundry/dev"！）
+curl -sf -X POST "$READ_URL/v2/query" \
+  -H "Authorization: Bearer $READ_TOK" \
+  -H 'Content-Type: application/json' \
+  -d "$AST"
+echo
+```
+
+5. **攻击 4 — 触发写代理 `recheck` 围栏（模拟本体被删或租约丢失）**
+
+```bash
+curl -sf -X POST http://127.0.0.1:18081/v1/graph/proxy-fence \
+  -H 'Content-Type: application/json' -d '{"broken":true}'
+echo
+# 再请求写代理，recheck 缓存过期（或立即可验证强制拦截）
+```
+
+### 第三步：运行本章包内单元测试 +（可选）与原仓库对齐检查
+
+停掉 `cmd/foundry` 后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./pkg/helixgateway/... ./graphproxy/...
-go test ./ontologyagent -run 'TestAsking'
-go test ./workers/foundry-graph-worker -run 'TestFitsChangeFile|TestRenewLease|TestChange'
+go test -v ./pkg/helixgateway/... ./graphproxy/...
+go test -v ./ontologyagent -run 'TestAsking'
+go test -v ./workers/foundry-graph-worker -run 'TestFitsChangeFile|TestRenewLease|TestChange'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 07 "$LEARN"
 ```
 
-特别留意 `graphproxy` 与 `foundry-graph-worker` 的单测：它们会真实演练 **JSON 重复键走私拦截**、**非法 `X-Helix-*` 头拒绝**、**429/503 限流自动退避重试**、**Diff Reload 准入**以及 **`renewLease` 超时即断流**！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| 重复键走私 `{"request_type":"read","request_type":"write"}` 竟返回了 200 | 只读代理用了 `json.Unmarshal` 直接解到 struct，覆盖了前一个键 | 必须用 `json.NewDecoder` 手动遍历顶层 Token，发现两个 `request_type` 立即拒绝 |
+| 伪造 `X-Helix-Tenant-ID` 未被拦截 | `readQuery` 漏检了大小写不敏感的 `X-Helix-*` 请求头前缀 | 检查 `graphproxy/graphproxy.go` 的请求头遍历 |
+| `AskingQuery` 返回的 AST 缺少 `literal` | `limit.count` 写成了裸数字而非 `{"literal": AskingReviewsMax}` | 检查 `ontologyagent/asking.go` |
 
 **新的症状出现了**：现在实体、关系、证据和待审项都已经安全落进 HelixDB 了，但真实抽取必有歧义、冲突和未声明的新关系，自动化编排怕配出死循环，受限成员只能看授权数据源。第 8 章，我们只新增 32 个文件，把整套**数据治理闭环**亲手写实！

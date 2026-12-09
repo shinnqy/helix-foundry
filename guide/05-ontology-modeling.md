@@ -433,17 +433,391 @@ WHERE id=? AND deleted_at IS NULL AND current_version_id <=> ?`, versionID, onto
 - **`current_version_id <=> ?`**：MySQL 空安全等号！第一次发布时 `current_version_id` 是 `NULL`，普通 `= NULL` 永远为假，`<=>` 让“从无到 v1”和“从 v1 切到 v2”统一走一条 CAS SQL；配合第 11 章 `openDB` 打开的 `ClientFoundRows = true`，未命中即返回 `ErrConflict`（乐观锁冲突）。
 - **同事务调用 `pruneFoundryReviewDecisions`**：如果 v2 删掉了某个属性或实体类型，残留在表里的对应审核决策如果留到加载阶段会导致冲突；发布瞬间原子裁剪，保持全局一致。
 
-## 5.7 本章验收
+## 5.7 接入第 2 章骨架：把真实 MySQL 租约队列与本体校验/CAS 接进 `cmd/foundry`
+
+还记得第 2 章 `cmd/foundry/main.go` 里的 `onTick` 只是个空转心跳吗？现在我们把它**升级成真正的分布式租约 Worker**！给 `cmd/foundry` 加上 `-db-dsn` 和 `-worker-id` 参数：
+- **不传 `-db-dsn` 时**：`POST /v1/ontologies/validate` 照常可用（直接验证 `ontology.Parse`、`ontology.Validate` 和三端一致的 `model.FoundryNormName`）；
+- **传入 MySQL `-db-dsn` 时**：自动建出本章 3 张核心表（`connector_syncs`、`foundry_ontologies`、`foundry_ontology_versions`），构造真实 `store.NewMySQL`，把第 2 章的 `onTick` 升级为周期调用 **`st.ClaimConnectorSync(ctx, workerID, 30*time.Second)`**，同时新增：
+  - `POST /v1/syncs`：调用 `st.EnqueueConnectorSync`（同一 `connector_id` 重复入队返回 `409 Conflict`，实证 `UNIQUE(connector_id, active_key)`）；
+  - `POST /v1/ontologies/{id}/current`：调用 `st.SetCurrentOntologyVersion`（实证 `current_version_id <=> ?` 与 `ClientFoundRows` 乐观锁 CAS）。
+
+### 1. 追加 import、命令行参数与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"database/sql"
+
+	gomysql "github.com/go-sql-driver/mysql"
+	"github.com/helixdb/helix-foundry/backend/ontology"
+	"github.com/helixdb/helix-foundry/backend/pkg/id"
+	"github.com/helixdb/helix-foundry/backend/store"
+	"github.com/helixdb/helix-foundry/backend/store/model"
+```
+
+在 `// +guide:flags` 前追加 `-db-dsn` 与 `-worker-id`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:flags -->
+
+```go
+	dbDSN := flags.String("db-dsn", "", "MySQL DSN for lease queue and ontology CAS (optional)")
+	workerID := flags.String("worker-id", "", "worker identity for ClaimConnectorSync (defaults to random)")
+```
+
+在 `// +guide:routes` 前挂载本章路由并升级 `onTick`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	if *workerID == "" {
+		*workerID = id.NewWorkerID()
+	}
+	registerCh05StoreAndOntology(ctx, apiMux, *dbDSN, *workerID, &onTick)
+```
+
+### 2. 追加处理器实现
+
+在 `// +guide:handlers` 前追加 `labWorkspaces` 与 `registerCh05StoreAndOntology`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+type labWorkspaces struct{}
+
+func (labWorkspaces) Table() string                                     { return "workspaces" }
+func (labWorkspaces) Lock(context.Context, store.Executor, string) error { return nil }
+func (labWorkspaces) Deleting(context.Context, store.Executor, string) (bool, error) {
+	return false, nil
+}
+
+func registerCh05StoreAndOntology(ctx context.Context, mux *http.ServeMux, dsn, workerID string, onTick *func(context.Context)) {
+	mux.HandleFunc("POST /v1/ontologies/validate", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Definition json.RawMessage `json:"definition"`
+			Tables     []struct {
+				ConnectorID string   `json:"connector_id"`
+				Name        string   `json:"name"`
+				Columns     []string `json:"columns"`
+			} `json:"tables"`
+			NormSamples []string `json:"norm_samples"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		norms := make(map[string]string, len(req.NormSamples))
+		for _, s := range req.NormSamples {
+			norms[s] = model.FoundryNormName(s)
+		}
+		if len(req.Definition) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"valid": true, "normalized": norms})
+			return
+		}
+		def, err := ontology.Parse(req.Definition)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "stage": "parse", "error": err.Error(), "normalized": norms})
+			return
+		}
+		tables := make([]ontology.Table, 0, len(req.Tables))
+		for _, t := range req.Tables {
+			tables = append(tables, ontology.Table{ConnectorID: t.ConnectorID, Name: t.Name, Columns: t.Columns})
+		}
+		if err := ontology.Validate(def, tables); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "stage": "validate", "error": err.Error(), "normalized": norms})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":      true,
+			"entities":   len(def.Entities),
+			"normalized": norms,
+		})
+	})
+
+	var st store.Store
+	var db *sql.DB
+	if dsn != "" {
+		cfg, err := gomysql.ParseDSN(dsn)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "parse db-dsn:", err)
+			os.Exit(1)
+		}
+		cfg.ParseTime = true
+		cfg.InterpolateParams = true
+		cfg.ClientFoundRows = true
+		cfg.MultiStatements = true
+		db, err = sql.Open("mysql", cfg.FormatDSN())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "open mysql:", err)
+			os.Exit(1)
+		}
+		if err := db.PingContext(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "ping mysql:", err)
+			os.Exit(1)
+		}
+		const ddl = `
+CREATE TABLE IF NOT EXISTS connector_syncs (
+  id CHAR(26) NOT NULL PRIMARY KEY,
+  connector_id CHAR(26) NOT NULL,
+  workspace_id CHAR(26) NOT NULL,
+  status VARCHAR(16) NOT NULL,
+  active_key TINYINT NULL,
+  lease_owner VARCHAR(64) NULL,
+  lease_until DATETIME(6) NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  error TEXT NULL,
+  rows_synced BIGINT NULL,
+  requested_by_user_id CHAR(26) NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  started_at DATETIME(6) NULL,
+  finished_at DATETIME(6) NULL,
+  origin VARCHAR(16) NOT NULL DEFAULT 'manual',
+  mode VARCHAR(16) NOT NULL DEFAULT 'changes',
+  UNIQUE KEY connector_syncs_active_uq (connector_id, active_key)
+);
+CREATE TABLE IF NOT EXISTS foundry_ontologies (
+  id CHAR(26) NOT NULL PRIMARY KEY,
+  workspace_id CHAR(26) NOT NULL,
+  name VARCHAR(120) NOT NULL,
+  current_version_id CHAR(26) NULL,
+  deleted_at DATETIME(6) NULL
+);
+CREATE TABLE IF NOT EXISTS foundry_ontology_versions (
+  id CHAR(26) NOT NULL PRIMARY KEY,
+  workspace_id CHAR(26) NOT NULL,
+  ontology_id CHAR(26) NOT NULL,
+  version INT UNSIGNED NOT NULL,
+  format VARCHAR(16) NOT NULL,
+  definition JSON NOT NULL
+);`
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			fmt.Fprintln(os.Stderr, "init ch05 schema:", err)
+			os.Exit(1)
+		}
+		st = store.NewMySQL(db, labWorkspaces{})
+		prevTick := *onTick
+		*onTick = func(tctx context.Context) {
+			prevTick(tctx)
+			claimed, err := st.ClaimConnectorSync(tctx, workerID, 30*time.Second)
+			if err != nil {
+				log.From(tctx).Error("claim connector sync failed", "err", err)
+				return
+			}
+			if claimed != nil {
+				log.From(tctx).Info("claimed connector sync",
+					"worker_id", workerID, "sync_id", claimed.ID,
+					"connector_id", claimed.ConnectorID, "attempts", claimed.Attempts)
+			}
+		}
+	}
+
+	mux.HandleFunc("POST /v1/syncs", func(w http.ResponseWriter, r *http.Request) {
+		if st == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pass -db-dsn to enable MySQL lease queue"})
+			return
+		}
+		var req struct {
+			WorkspaceID string `json:"workspace_id"`
+			ConnectorID string `json:"connector_id"`
+			Origin      string `json:"origin"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if req.WorkspaceID == "" {
+			req.WorkspaceID = "ws_demo"
+		}
+		sync := &model.ConnectorSync{
+			ID:          id.New(),
+			WorkspaceID: req.WorkspaceID,
+			ConnectorID: req.ConnectorID,
+			Origin:      model.ConnectorSyncOrigin(req.Origin),
+		}
+		err := st.EnqueueConnectorSync(r.Context(), sync)
+		if errors.Is(err, store.ErrConflict) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "connector already has an active sync", "conflict": true})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"id": sync.ID, "status": "queued"})
+	})
+
+	mux.HandleFunc("POST /v1/ontologies/{id}/current", func(w http.ResponseWriter, r *http.Request) {
+		if st == nil || db == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pass -db-dsn to enable MySQL ontology CAS"})
+			return
+		}
+		ontID := r.PathValue("id")
+		var req struct {
+			VersionID string  `json:"version_id"`
+			Expected  *string `json:"expected"`
+			Seed      bool    `json:"seed"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if req.Seed {
+			_, _ = db.ExecContext(r.Context(), `INSERT IGNORE INTO foundry_ontologies (id, workspace_id, name) VALUES (?, 'ws_demo', 'demo')`, ontID)
+			_, _ = db.ExecContext(r.Context(), `INSERT IGNORE INTO foundry_ontology_versions (id, workspace_id, ontology_id, version, format, definition) VALUES (?, 'ws_demo', ?, 1, 'foundry_v1', '{}')`, req.VersionID, ontID)
+		}
+		err := st.SetCurrentOntologyVersion(r.Context(), ontID, req.VersionID, req.Expected)
+		if errors.Is(err, store.ErrConflict) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "version CAS mismatch", "conflict": true})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ontology_id": ontID, "current_version_id": req.VersionID})
+	})
+}
+```
+
+## 5.8 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑验证）
+
+### 第一步：起一个本地 MySQL 8.0 容器
+
+```bash
+docker run -d --rm --name foundry-ch05-mysql \
+  -e MYSQL_ROOT_PASSWORD=pass \
+  -e MYSQL_DATABASE=foundry \
+  -p 13306:3306 mysql:8.0
+# 等 MySQL 就绪
+until docker exec foundry-ch05-mysql mysqladmin ping -ppass --silent 2>/dev/null; do sleep 1; done
+```
+
+### 第二步：启动两个你自己的 `cmd/foundry` Worker，实测分布式租约与防并发
+
+```bash
+cd "$LEARN/backend"
+# 终端 A（Worker 1，对外提供 HTTP API）
+go run ./cmd/foundry \
+  -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083 \
+  -worker-id worker-A -tick 1s \
+  -db-dsn 'root:pass@tcp(127.0.0.1:13306)/foundry'
+
+# 终端 B（Worker 2，共享同一 MySQL，竞争认领租约）
+go run ./cmd/foundry \
+  -listen 127.0.0.1:18082 -health-listen 127.0.0.1:18084 \
+  -worker-id worker-B -tick 1s \
+  -db-dsn 'root:pass@tcp(127.0.0.1:13306)/foundry'
+```
+
+### 第三步：另开终端，逐项验证本章 4 个核心工程问题
+
+1. **验证 `ontology.Parse` / `Validate` 严格校验与 `FoundryNormName` 三端一致归一化**
+
+```bash
+# 拼错字段 primaryKey（应被 DisallowUnknownFields 拒绝）+ 检验特殊 Unicode/缩写归一化
+curl -s -X POST http://127.0.0.1:18081/v1/ontologies/validate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "definition": {"entities": [{"name": "Customer", "primaryKey": "id"}]},
+    "norm_samples": ["İstanbul", "Node.js", ".NET", "U.S. Corp.", "ΟΔΥΣΣΕΥΣ"]
+  }'
+echo
+```
+
+预期输出：`"valid":false,"stage":"parse"`（准确拦截未知字段 `primaryKey`），同时 `normalized` 中：
+- `"İstanbul"` → `"istanbul"`（土耳其带点大写 `İ` 正确折叠）
+- `"Node.js"` → `"node.js"`、`.NET` → `".net"`（点号保留）
+- `"U.S. Corp."` → `"u s corp"`（单字母缩写与句末句号折叠为空格）
+- `"ΟΔΥΣΣΕΥΣ"` → `"οδυσσευσ"`（希腊词尾 `ς → σ` 统一）
+
+再发一份合法本体，确认校验通过（`"valid":true,"entities":1`）：
+
+```bash
+curl -sf -X POST http://127.0.0.1:18081/v1/ontologies/validate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "definition": {
+      "entities": [{
+        "name": "Customer",
+        "source": {"connector_id": "conn_1", "table": "customers"},
+        "primary_key": "id",
+        "properties": [{"name": "name", "type": "string"}]
+      }]
+    },
+    "tables": [{"connector_id": "conn_1", "name": "customers", "columns": ["id", "name"]}]
+  }'
+echo
+```
+
+2. **验证 `active_key` 唯一键（同连接器重复入队被拦）+ 双 Worker `FOR UPDATE SKIP LOCKED` 认领**
+
+```bash
+# 第一次入队 conn_pg_1：应返回 HTTP 201
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/syncs \
+  -H 'Content-Type: application/json' \
+  -d '{"workspace_id":"ws_1","connector_id":"conn_pg_1"}'
+
+# 紧接着再入队 conn_pg_1：应返回 HTTP 409 Conflict（UNIQUE(connector_id, active_key) 生效！）
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/syncs \
+  -H 'Content-Type: application/json' \
+  -d '{"workspace_id":"ws_1","connector_id":"conn_pg_1"}'
+
+# 再入队另一个连接器 conn_pg_2（同 workspace），观察是否最多只有一个非 events 同步在运行
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/syncs \
+  -H 'Content-Type: application/json' \
+  -d '{"workspace_id":"ws_1","connector_id":"conn_pg_2"}'
+
+# 等 2 秒后直接查 MySQL 验证租约归属！
+sleep 2
+docker exec foundry-ch05-mysql mysql -uroot -ppass foundry -e \
+  "SELECT id, connector_id, status, lease_owner, attempts FROM connector_syncs;"
+```
+
+预期结果：
+- 终端 A 和终端 B 中**恰好只有一个**打印了 `claimed connector sync`；
+- `SELECT` 显示 `conn_pg_1` 为 `running`、`attempts=1`、`lease_owner` 为 `worker-A` 或 `worker-B` 之一；而同工作区的 `conn_pg_2` 保持 `queued`（每工作区每类最多 1 个活跃同步防饥饿规则生效！）。
+
+3. **验证 `<=>` 乐观锁 CAS（`NULL → v1` 首次发布 + 并发过时 CAS 被拒）**
+
+```bash
+# 1) 从 NULL 首次发布 v1（expected: null）：应返回 HTTP 200
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/current \
+  -H 'Content-Type: application/json' \
+  -d '{"version_id":"ver_1","expected":null,"seed":true}'
+
+# 2) 模拟另一个并发请求仍以为当前是 NULL 试图覆盖为 ver_2：应返回 HTTP 409 Conflict！
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/current \
+  -H 'Content-Type: application/json' \
+  -d '{"version_id":"ver_2","expected":null,"seed":true}'
+
+# 3) 带着正确的 expected="ver_1" 升级到 ver_2：应返回 HTTP 200！
+curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/ontologies/ont_1/current \
+  -H 'Content-Type: application/json' \
+  -d '{"version_id":"ver_2","expected":"ver_1","seed":true}'
+```
+
+### 第四步：收尾、运行包内单元测试 +（可选）与原仓库对齐检查
+
+停掉两个 `cmd/foundry` 和临时 MySQL 容器（`docker stop foundry-ch05-mysql`）后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./ontology/...
-go test ./store/model -run 'TestFoundryNormName|TestFoundryReviewDecision'
-go test ./syncer -run 'TestSyncerChanges|TestSyncerPushed'
+go test -v ./ontology/...
+go test -v ./store/model -run 'TestFoundryNormName|TestFoundryReviewDecision'
+go test -v ./syncer -run 'TestSyncerChanges|TestSyncerPushed'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 05 "$LEARN"
 ```
 
-所有单测通过且 `steps.py check 05 "$LEARN"` 匹配！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| 重复调用 `POST /v1/ontologies/ont_1/current` 传相同 `version_id` 也报 `409` | MySQL 驱动漏配 `ClientFoundRows=true`，导致值未变时 `RowsAffected() == 0` | 确认 `cfg.ClientFoundRows = true` 已开启 |
+| `expected: null` 首次发布直接 `409` | SQL 写成了 `current_version_id = ?` 而非空安全等号 `<=>` | 检查 `SetCurrentOntologyVersion` 是否使用 `current_version_id <=> ?` |
+| `FoundryNormName("İstanbul")` 多出组合点字符 | 未在 `ToLower` 之前将 `\u0130` 规范为 `'I'` | 检查 `FoundryNormName` 的 `strings.Map` 分支 |
 
 **新的症状出现了**：现在我们彻底掌握了 MySQL 租约队列、同步模式决策与 `ontology.toml` / `mappings.toml` 的结构、校验、归一化和版本发布，但真实企业有几十张表和上百份文档，怎么让 **Ontology Agent** 自动起草多轮草案、生成稳定源标识与文档抽取路由，同时绝不把模型密钥写进日志？第 6 章，我们引入 `ontologyagent`、`ontologygen`、`ai` 与契约目录 `contract/`，进入 **Ontology Agent 建模与映射流水线**！

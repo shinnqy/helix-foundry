@@ -335,15 +335,283 @@ func (g *Generator) Run(ctx context.Context, gen *model.OntologyGeneration) (ont
 4. **`StatusSourceUnavailable` → `cache.Forget(sources)`**：若本地 `/work` 缓存里的解压文件损坏或被意外清掉，立刻清除缓存条目并触发重试重新从 S3 下载！
 5. **去重 `delete(inner, "questions")`**：顶层 `Definition.Questions` 已存了一份问题，删掉 `draft.questions` 里的重复副本，避免浪费 `3 MiB` 的存储空间。
 
-## 6.6 本章验收
+## 6.6 接入第 2 章骨架：给 `cmd/foundry` 挂上本体 Agent gRPC 管道与准入门禁
+
+为了**完全脱离外部商业 API 和本地模型**就能验证整条 gRPC 流式调用与密钥隔离，我们在 `cmd/foundry` 里启动一个进程内环回 `agentv1.AgentServer`（纯确定性协议测试桩，监听 `127.0.0.1:0`），用你刚写的真实 `ontologyagent.Dial` 客户端去连它，并在 `:8081` 暴露 4 个验收端点：
+- `POST /v1/ontology/source-id`：调用 `ontologyagent.TableSourceID`，验证稳定源标识与超长表名 16 位 SHA-256 哈希截断；
+- `POST /v1/ontology/routes`：调用 `ontologyagent.ParseDocumentRoutes`，验证文档抽取路由解析与非法模式拒绝；
+- `POST /v1/ontology/check-load`：调用 `ontologyagent.LoadRefusal`，验证阻塞问题未答/`budget_exhausted` 拦截；
+- `POST /v1/ontology/turn-check`：用 `ontologyagent.NewModelKey` 封装密钥，验证 `fmt.Sprint`/`json.Marshal` 零泄露，并通过真实 gRPC `Client.Turn` 验证密钥走 `x-helix-model-key` 元数据、流式事件与 `needs_input` → `done` 状态机！
+
+### 1. 追加 import 与路由注册
+
+在 `backend/cmd/foundry/main.go` 的 `// +guide:imports` 前追加包依赖：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:imports -->
+
+```go
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+
+	"github.com/helixdb/helix-foundry/backend/ontologyagent"
+	agentv1 "github.com/helixdb/helix-foundry/backend/pb/gen/go/ontology_agent/v1"
+```
+
+在 `// +guide:routes` 前挂载本章路由：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:routes -->
+
+```go
+	registerCh06OntologyAgent(apiMux)
+```
+
+### 2. 追加处理器与环回 gRPC 协议桩实现
+
+在 `// +guide:handlers` 前追加 `labAgentServer` 与 `registerCh06OntologyAgent`：
+
+<!-- insert-before: backend/cmd/foundry/main.go :: // +guide:handlers -->
+
+```go
+type labAgentServer struct {
+	agentv1.UnimplementedAgentServer
+	mu          sync.Mutex
+	lastMetaKey string
+}
+
+func (s *labAgentServer) GetInfo(context.Context, *agentv1.GetInfoRequest) (*agentv1.GetInfoResponse, error) {
+	return &agentv1.GetInfoResponse{ContractVersion: ontologyagent.ContractVersion}, nil
+}
+
+func (s *labAgentServer) Turn(req *agentv1.TurnRequest, stream grpc.ServerStreamingServer[agentv1.TurnEvent]) error {
+	if md, ok := metadata.FromIncomingContext(stream.Context()); ok {
+		if vals := md.Get(ontologyagent.ModelKeyHeader); len(vals) > 0 {
+			s.mu.Lock()
+			s.lastMetaKey = vals[0]
+			s.mu.Unlock()
+		}
+	}
+	var in struct {
+		Feedback string `json:"feedback"`
+	}
+	_ = json.Unmarshal([]byte(req.GetRequestJson()), &in)
+
+	_ = stream.Send(&agentv1.TurnEvent{Kind: &agentv1.TurnEvent_EventJson{
+		EventJson: `{"event":"turn_started","model":{"provider":"anthropic","name":"claude-sonnet"}}`,
+	}})
+	_ = stream.Send(&agentv1.TurnEvent{Kind: &agentv1.TurnEvent_EventJson{
+		EventJson: `{"event":"usage","usage":{"input_tokens":120,"output_tokens":45}}`,
+	}})
+	result := `{"status":"needs_input","state":{"rev":1},"draft":{"ontology_toml":"[ontology]\nname=\"demo\"\n","mappings_toml":"version=1\n","draft":{"rev":1,"questions":[{"id":"q1","blocking":true,"prompt":"Confirm Customer PK?"}]}},"usage":{"input_tokens":120,"output_tokens":45}}`
+	if strings.TrimSpace(in.Feedback) != "" {
+		result = `{"status":"done","state":{"rev":2},"draft":{"ontology_toml":"[ontology]\nname=\"demo\"\n","mappings_toml":"version=1\n","draft":{"rev":2,"questions":[]}},"rules":{"count":1,"evaluated":1},"usage":{"input_tokens":200,"output_tokens":80}}`
+	}
+	return stream.Send(&agentv1.TurnEvent{Kind: &agentv1.TurnEvent_ResultJson{ResultJson: result}})
+}
+
+func registerCh06OntologyAgent(mux *http.ServeMux) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch06 mock agent listen:", err)
+		os.Exit(1)
+	}
+	srv := grpc.NewServer()
+	agentSrv := &labAgentServer{}
+	agentv1.RegisterAgentServer(srv, agentSrv)
+	go func() { _ = srv.Serve(ln) }()
+
+	agentClient, err := ontologyagent.Dial(ln.Addr().String())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ch06 dial agent:", err)
+		os.Exit(1)
+	}
+
+	mux.HandleFunc("POST /v1/ontology/source-id", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ConnectorID string `json:"connector_id"`
+			Table       string `json:"table"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		sid := ontologyagent.TableSourceID(req.ConnectorID, req.Table)
+		writeJSON(w, http.StatusOK, map[string]any{"source_id": sid, "length": len(sid)})
+	})
+
+	mux.HandleFunc("POST /v1/ontology/routes", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		routes, err := ontologyagent.ParseDocumentRoutes(string(raw))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sets": routes.Sets()})
+	})
+
+	mux.HandleFunc("POST /v1/ontology/check-load", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		genID := "gen_demo"
+		refusal, err := ontologyagent.LoadRefusal(&model.OntologyVersion{
+			Format:       model.OntologyFormatAgentBundle,
+			Definition:   raw,
+			GenerationID: &genID,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"allowed": refusal == "", "refusal": refusal})
+	})
+
+	mux.HandleFunc("POST /v1/ontology/turn-check", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			APIKey   string `json:"api_key"`
+			Feedback string `json:"feedback"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		key := ontologyagent.NewModelKey(req.APIKey)
+		marshaled, _ := json.Marshal(key)
+		leaked := req.APIKey != "" && (strings.Contains(fmt.Sprint(key), req.APIKey) ||
+			strings.Contains(fmt.Sprintf("%#v", key), req.APIKey) ||
+			strings.Contains(string(marshaled), req.APIKey))
+
+		body, _ := json.Marshal(map[string]any{"feedback": req.Feedback})
+		events := 0
+		raw, err := agentClient.Turn(r.Context(), body, key, func(json.RawMessage) { events++ })
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		turn, err := ontologyagent.DecodeTurnResult(raw)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		agentSrv.mu.Lock()
+		metaMatched := agentSrv.lastMetaKey == req.APIKey
+		agentSrv.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"key_leaked_in_fmt_or_json": leaked,
+			"key_sent_via_grpc_meta":    metaMatched,
+			"events_received":           events,
+			"status":                    turn.Status.Kind,
+			"draft_rev":                 turn.DraftRev,
+		})
+	})
+}
+```
+
+## 6.7 本章验收（完全脱离原项目，在你的 `$LEARN` 中实跑验证）
+
+### 第一步：启动你自己的 `cmd/foundry`
+
+```bash
+cd "$LEARN/backend"
+go run ./cmd/foundry -listen 127.0.0.1:18081 -health-listen 127.0.0.1:18083
+```
+
+### 第二步：另开终端，逐项验证本章 4 个核心工程问题
+
+1. **验证 `TableSourceID` 确定性生成（`src_` + 16 位 SHA-256 哈希，永不冲突且长度恒定为 20）**
+
+```bash
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/source-id \
+  -H 'Content-Type: application/json' \
+  -d '{"connector_id":"conn_01","table":"orders"}'
+echo
+# 预期：{"length":20,"source_id":"src_f59c57873694717d"}
+
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/source-id \
+  -H 'Content-Type: application/json' \
+  -d '{"connector_id":"conn_01","table":"public.quarterly_enterprise_customer_billing_ledger_archive_2026_v2"}'
+echo
+# 预期：长度依然恒定为 20，格式为 "src_<16位十六进制>"，且相同输入多次请求完全一致！
+```
+
+2. **验证 `ParseDocumentRoutes` 文档抽取路由解析与非法配置拒绝**
+
+```bash
+# 合法 [extractions.<name>] 路由：应返回 {"sets":["set_contracts"]}
+cat <<'EOF' | curl -sf -X POST http://127.0.0.1:18081/v1/ontology/routes --data-binary @-
+[extractions.commitments]
+documents = ["set_contracts"]
+EOF
+echo
+
+# 把 documents 错配成非法字符串 "structured"（既非 "all" 也非列表）：应返回 HTTP 400 拦截！
+cat <<'EOF' | curl -s -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:18081/v1/ontology/routes --data-binary @-
+[extractions.commitments]
+documents = "structured"
+EOF
+```
+
+3. **验证 `LoadRefusal` 加载前准入门禁（拦截未完成草案 / 漏评测规则 / 放行合规草案）**
+
+```bash
+# 1) 状态仍为 needs_input：allowed 必须为 false！
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/check-load \
+  -H 'Content-Type: application/json' \
+  -d '{"format":"agent_bundle","status":"needs_input","ontology_toml":"[ontology]\n","mappings_toml":"version=1\n","questions":[{"id":"q1","blocking":true,"prompt":"Which column is PK?"}]}'
+echo
+
+# 2) 状态为 done 但缺少 rules 评测记录：allowed 必须为 false！
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/check-load \
+  -H 'Content-Type: application/json' \
+  -d '{"format":"agent_bundle","status":"done","ontology_toml":"[ontology]\n","mappings_toml":"version=1\n","questions":[]}'
+echo
+
+# 3) 状态为 done 且 rules 全部评测通过（count=1, evaluated=1）：allowed 必须为 true！
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/check-load \
+  -H 'Content-Type: application/json' \
+  -d '{"format":"agent_bundle","status":"done","ontology_toml":"[ontology]\n","mappings_toml":"version=1\n","rules":{"count":1,"evaluated":1},"questions":[]}'
+echo
+```
+
+4. **验证 `NewModelKey` 零泄露 + 真实环回 gRPC 两轮起草（`needs_input` → `done`）**
+
+```bash
+# 第 1 轮（无 feedback）：应返回 status="needs_input", key_leaked_in_fmt_or_json=false, key_sent_via_grpc_meta=true!
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/turn-check \
+  -H 'Content-Type: application/json' \
+  -d '{"api_key":"sk-ant-super-secret-demo-999","feedback":""}'
+echo
+
+# 第 2 轮（提交用户回答 feedback）：应推进到 status="done", draft_rev=2!
+curl -sf -X POST http://127.0.0.1:18081/v1/ontology/turn-check \
+  -H 'Content-Type: application/json' \
+  -d '{"api_key":"sk-ant-super-secret-demo-999","feedback":"Use customer_id as primary key"}'
+echo
+```
+
+### 第三步：运行本章包内单元测试 +（可选）与原仓库对齐检查
+
+停掉 `cmd/foundry` 后执行：
 
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./ontologyagent -run 'TestTableSourceID|TestParseDocumentRoutes|TestModelKey|TestLoadRefusal|TestGenerator'
+go test -v ./ontologyagent -run 'TestTableSourceID|TestParseDocumentRoutes|TestModelKey|TestLoadRefusal|TestGenerator'
+# 可选：核对与上游代码一致
 python3 "$UPSTREAM/guide/tools/steps.py" check 06 "$LEARN"
 ```
 
-所有单测通过且 `steps.py check 06 "$LEARN"` 匹配！
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| `key_leaked_in_fmt_or_json` 为 `true` | `ModelKey` 漏实现了 `String()` / `GoString()` / `MarshalJSON()` 之一 | 检查 `ontologyagent/key.go` 的脱敏方法 |
+| `key_sent_via_grpc_meta` 为 `false` | `Client.Turn` 未通过 `metadata.AppendToOutgoingContext` 注入 `ModelKeyHeader` | 检查 `ontologyagent/client.go` 的 `withKey` |
+| `LoadRefusal` 对 `budget_exhausted` 放行了 | `LoadRefusal` 漏检 `StatusBudgetExhausted` 或 `blocking` 问题 | 检查 `ontologyagent/generator.go` 的 `LoadRefusal` |
 
 **新的症状出现了**：现在 Ontology Agent 已经能多轮起草并通过规则准入门禁产出可加载的本体版本，但真正把结构化表和文档抽取写进 **HelixDB** 时，Foundry 怎么既让 Agent 顺畅读写 HelixDB，又绝不交出 HelixDB 密钥和跨租户权限？只读查询怎么防 JSON 重复键走私？以及真正驱动写入的 `GraphWorker` 怎么判断极速增量 **Diff Reload**、又怎么在 MySQL 断网时用本地时间硬围栏秒级掐断写代理？第 7 章，我们只新增 39 个文件，一口气把 **HelixDB 网关、`graphproxy` 代理围栏与 `GraphWorker` 增量加载器**亲手写实！
