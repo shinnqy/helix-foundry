@@ -1,847 +1,935 @@
+# Ordered additions to a single learner tree. Ranges are from the pinned file.
 revision = "9ffd68f0de6a686930e7ea85485f28dc1ad9cab8"
 source_roots = [
-    "LICENSE", "NOTICE", "compose.yaml",
-    "backend", "contract", "local", "examples",
-    "Dockerfile", ".dockerignore", ".env.example", ".node-version",
-    "package.json", "pnpm-lock.yaml", "next.config.ts",
-    "postcss.config.mjs", "tsconfig.json",
-    "public", "scripts", "src", "agent-host",
+    "LICENSE",
+    "NOTICE",
+    "backend",
+    "contract",
+    "local",
+    "examples",
+    "compose.yaml",
+    "Dockerfile",
+    ".dockerignore",
+    ".env.example",
+    ".node-version",
+    "package.json",
+    "pnpm-lock.yaml",
+    "next.config.ts",
+    "postcss.config.mjs",
+    "tsconfig.json",
+    "public",
+    "scripts",
+    "src",
+    "agent-host",
+    "mock",
+    "tests",
+    "test-support",
+    "playwright.config.ts",
+    "playwright.docs.config.ts",
+    "playwright.stack.config.ts",
+    "vitest.config.ts",
+    "eslint.config.mjs",
+    ".prettierignore",
 ]
 
 [steps."02"]
 source = [
-    "LICENSE", "NOTICE", "compose.yaml",
-    "backend/go.mod", "backend/go.sum",
-    "backend/pkg/log/*",
-    "backend/server/endpoint/*",
-    "backend/server/tasks/*",
+    "LICENSE",
+    "NOTICE",
+    "backend/cmd/foundry/config.go",
+    "backend/cmd/foundry/foundry.yaml",
+    "backend/cmd/foundry/health.go",
+    "backend/cmd/foundry/main.go",
+    "backend/cmd/foundry/run.go",
+    "backend/cmd/foundry/secrets.go",
+    "backend/go.mod",
+    "backend/go.sum",
+    "backend/pkg/log/log.go",
+]
+
+[steps."02".changes]
+"backend/cmd/foundry/foundry.yaml" = [
+    [1, 13, ""],
+    [15, 20, ""],
+    [22, 23, ""],
+    [25, 136, "log:\n  format: json\n  level: info\n"],
+]
+"backend/cmd/foundry/secrets.go" = [
+    [4, 4, ""],
+    [18, 19, ""],
+    [176, 233, ""],
 ]
 
 [steps."03"]
-requires = ["tasks-Tick"]
 source = [
-    "backend/pkg/id/id.go",
-    "backend/pkg/secretbox/*",
-    "backend/snapshot/*",
-    "backend/pb/gen/go/helix/foundry/v1/*",
-    "backend/access/*",
-    "!backend/access/*_test.go",
-    "backend/agentquestion/agentquestion.go",
-    "backend/events/*",
-    "!backend/events/*_test.go",
-    "!backend/events/testdata/*",
-    "backend/store/model/*",
-    "!backend/store/model/*_test.go",
+    "backend/api/access.go",
+    "backend/api/actor.go",
+    "backend/api/connectors.go",
+    "backend/api/deps.go",
+    "backend/api/plan.go",
+    "backend/api/preconditions.go",
+    "backend/api/service.go",
     "backend/config/config.go",
-    "backend/filesource/*",
-    "!backend/filesource/*_test.go",
     "backend/connector/connector.go",
-    "backend/connector/changes.go",
-    "backend/connector/documents.go",
-    "backend/connector/metrics.go",
-    "backend/connector/guard.go",
-    "backend/connector/keyring.go",
     "backend/connector/database.go",
-    "backend/connector/postgres.go",
-    "backend/connector/postgres_cdc.go",
-    "backend/connector/postgres_changes.go",
-    "backend/connector/s3.go",
-    "backend/connector/s3_access.go",
-    "backend/connector/s3_changes.go",
-    "backend/connector/events.go",
+    "backend/connector/guard.go",
     "backend/connector/guard_test.go",
+    "backend/connector/keyring.go",
+    "backend/connector/postgres.go",
+    "backend/local/auth.go",
+    "backend/local/directory/migrations/00001_directory.sql",
+    "backend/local/directory/migrations/migrations.go",
+    "backend/local/directory/service.go",
+    "backend/local/directory/store.go",
+    "backend/local/local.go",
+    "backend/local/methods.go",
+    "backend/pb/gen/go/helix/foundry/directory/v1/directory.pb.go",
+    "backend/pb/gen/go/helix/foundry/directory/v1/directory.pb.gw.go",
+    "backend/pb/gen/go/helix/foundry/directory/v1/directory_grpc.pb.go",
+    "backend/pb/gen/go/helix/foundry/v1/actor.pb.go",
+    "backend/pb/gen/go/helix/foundry/v1/foundry.pb.go",
+    "backend/pb/gen/go/helix/foundry/v1/foundry.pb.gw.go",
+    "backend/pb/gen/go/helix/foundry/v1/foundry_grpc.pb.go",
+    "backend/pb/gen/go/helix/foundry/v1/types.pb.go",
+    "backend/pkg/helixgateway/helixgateway.go",
+    "backend/pkg/id/id.go",
+    "backend/pkg/secretbox/secretbox.go",
+    "backend/pkg/secretbox/secretbox_test.go",
+    "backend/plan/plan.go",
+    "backend/ports/ports.go",
+    "backend/server/endpoint/endpoint.go",
+    "backend/server/endpoint/grpcmw.go",
+    "backend/store/connectors.go",
+    "backend/store/migrations/20261017000000_connectors.sql",
+    "backend/store/migrations/migrations.go",
+    "backend/store/model/connector.go",
+    "backend/store/sql.go",
+    "backend/store/store.go",
+    "local/acme/acme.sql",
+]
+
+[steps."03".changes]
+"backend/api/access.go" = [
+    [5, 6, ""],
+    [8, 9, ""],
+    [14, 14, ""],
+    [16, 18, ""],
+    [20, 21, ""],
+    [24, 32, ""],
+    [56, 70, "// The local interceptor has already resolved the owner and checked the workspace.\nfunc (s *Service) authorize(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {\n\tif actor(ctx).Source != ports.SourceUser {\n\t\treturn nil, status.Error(codes.PermissionDenied, \"workspace access required\")\n"],
+    [74, 715, ""],
+]
+"backend/api/deps.go" = [
+    [8, 13, ""],
+    [15, 16, ""],
+    [21, 23, ""],
+    [25, 60, "\tCfg   *config.Config\n\tDB    store.Store\n\tPlans ports.Plans\n"],
+]
+"backend/cmd/foundry/foundry.yaml" = [
+    [1, 13, "# The Acme example connects to the lab's loopback PostgreSQL.\n"],
+    [15, 20, ""],
+    [22, 22, "    rest: \"127.0.0.1:8081\"\n"],
+    [25, 53, ""],
+    [55, 66, "  connectors:\n    current_key_id: local\n"],
+    [68, 136, ""],
+]
+"backend/cmd/foundry/secrets.go" = [
+    [205, 205, ""],
+]
+"backend/connector/database.go" = [
+    [197, 196, "\nfunc orEmpty(raw json.RawMessage) json.RawMessage {\n\tif len(raw) == 0 {\n\t\treturn json.RawMessage(`{}`)\n\t}\n\treturn raw\n}\n"],
+]
+"backend/connector/postgres.go" = [
+    [6, 6, ""],
+    [8, 9, ""],
+    [32, 50, ""],
+    [170, 228, "\treturn tables.discovery(s.Tables)\n"],
+    [246, 368, ""],
+]
+"backend/local/auth.go" = [
+    [20, 20, ""],
+    [26, 29, "type Directory interface {\n\tOwner(context.Context) (directory.User, error)\n\tWorkspace(context.Context, string) (directory.Workspace, error)\n"],
+    [48, 51, "\tdigest    [sha256.Size]byte\n\tdirectory Directory\n\tlogger    *slog.Logger\n"],
+    [56, 56, "func NewAuthenticator(token string, directory Directory, logger *slog.Logger) (*Authenticator, error) {\n"],
+    [60, 60, "\treturn &Authenticator{digest: sha256.Sum256([]byte(token)), directory: directory, logger: logger}, nil\n"],
+    [145, 179, "\tif ws == \"\" {\n\t\treturn \"\", status.Error(codes.InvalidArgument, \"workspace_id is required\")\n"],
+]
+"backend/local/directory/service.go" = [
+    [5, 5, ""],
+    [20, 20, ""],
+    [61, 60, "\tdirectoryv1.UnimplementedDirectoryServiceServer\n"],
+    [219, 395, ""],
+    [481, 495, ""],
+]
+"backend/local/methods.go" = [
+    [43, 198, "\tdirectoryv1.DirectoryService_Whoami_FullMethodName:         checkHandler,\n\tdirectoryv1.DirectoryService_ListWorkspaces_FullMethodName: checkHandler,\n\tdirectoryv1.DirectoryService_GetWorkspace_FullMethodName:   checkHandler,\n\tfoundry(\"ListConnectorKinds\"):                              checkWorkspace,\n\tfoundry(\"TestConnector\"):                                   checkWorkspace,\n\tfoundry(\"ListConnectors\"):                                  checkWorkspace,\n\tfoundry(\"CreateConnector\"):                                 checkWorkspace,\n\tfoundry(\"GetConnector\"):                                    checkWorkspace,\n"],
+]
+"backend/ports/ports.go" = [
+    [23, 23, ""],
+    [25, 25, ""],
+    [28, 28, ""],
+    [155, 214, ""],
+    [241, 404, ""],
+]
+"backend/store/store.go" = [
+    [15, 15, ""],
+    [17, 19, ""],
+    [21, 22, ""],
+    [65, 70, "type Store interface {\n\tCreateConnector(context.Context, *model.Connector) error\n"],
+    [73, 275, ""],
+    [278, 561, ""],
+    [575, 661, ""],
 ]
 
 [steps."04"]
-requires = ["secretbox-Seal", "snapshot-Digest"]
 source = [
-    "backend/filesource/helpers_test.go",
-    "backend/filesource/fixtures_test.go",
-    "backend/filesource/parquet_test.go",
-    "backend/filesource/csv_test.go",
-    "backend/filesource/layout_test.go",
-    "backend/document/*",
-    "!backend/document/document_test.go",
-    "!backend/document/read/bomb_test.go",
+    "backend/api/connector_syncs.go",
+    "backend/connector/changes.go",
+    "backend/connector/metrics.go",
+    "backend/local/storage.go",
+    "backend/server/tasks/worker.go",
+    "backend/snapshot/changes.go",
+    "backend/snapshot/snapshot.go",
+    "backend/store/connector_syncs.go",
+    "backend/store/migrations/20261017100000_connector_syncs.sql",
+    "backend/store/migrations/20261019000000_foundry_ontologies.sql",
+    "backend/store/migrations/20261019000200_foundry_ontology_generation_title.sql",
+    "backend/store/migrations/20261020000000_foundry_loads.sql",
+    "backend/store/migrations/20261020000100_drop_foundry_loaded_version.sql",
+    "backend/store/migrations/20261024000000_foundry_questions.sql",
+    "backend/store/migrations/20261025000000_foundry_document_sets.sql",
+    "backend/store/migrations/20261025000100_foundry_load_ingest_violations.sql",
+    "backend/store/migrations/20261026000000_foundry_review_decisions.sql",
+    "backend/store/migrations/20261026000100_foundry_review_counts.sql",
+    "backend/store/migrations/20261026000300_foundry_load_decisions.sql",
+    "backend/store/migrations/20261027000000_foundry_revision_result.sql",
+    "backend/store/migrations/20261028000000_foundry_document_set_required.sql",
+    "backend/store/migrations/20261029000000_foundry_ontology_generation_cap.sql",
+    "backend/store/migrations/20261031000000_foundry_version_document_sets.sql",
+    "backend/store/migrations/20261031000100_foundry_data_layouts.sql",
+    "backend/store/migrations/20261031000200_foundry_workspace_documents.sql",
+    "backend/store/migrations/20261031000300_foundry_document_reads.sql",
+    "backend/store/migrations/20261101000000_foundry_sync_engine.sql",
+    "backend/syncer/credential.go",
+    "backend/syncer/syncer.go",
+    "backend/workers/foundry-sync-worker/metrics.go",
+    "backend/workers/foundry-sync-worker/task.go",
+]
+restore = [
+    "backend/cmd/foundry/secrets.go",
+]
+
+[steps."04".changes]
+"backend/api/connector_syncs.go" = [
+    [17, 17, ""],
+    [49, 51, ""],
+    [57, 66, ""],
+]
+"backend/api/plan.go" = [
+    [8, 9, ""],
+    [13, 13, ""],
+    [17, 17, ""],
+    [19, 19, ""],
+    [22, 130, ""],
+    [142, 143, ""],
+    [167, 168, "func (s *Service) foundryCatalog() *foundryplan.Catalog {\n\tif s.deps.Catalog != nil {\n\t\treturn s.deps.Catalog\n\t}\n\tc, err := foundryplan.NewCatalog(foundryconfig.DefaultPlans(), nil)\n\tif err != nil {\n\t\tpanic(err) // the default catalog is valid by construction\n\t}\n\treturn c\n}\n\n"],
+    [190, 238, ""],
+]
+"backend/connector/changes.go" = [
+    [8, 9, ""],
+    [78, 78, ""],
+    [142, 160, ""],
+]
+"backend/connector/connector.go" = [
+    [8, 8, ""],
+    [11, 11, ""],
+    [13, 13, ""],
+    [147, 149, ""],
+    [166, 193, ""],
+    [260, 304, ""],
+    [313, 333, "func NewCatalog(guard Guard) *Catalog {\n\treturn NewCatalogOf(&postgresKind{guard: guard})\n"],
+    [339, 339, "\tfor _, k := range NewCatalog(Guard{}).Kinds() {\n"],
+    [362, 407, ""],
+]
+"backend/connector/postgres.go" = [
+    [9, 9, ""],
+    [170, 228, "\treturn tables.discovery(s.Tables)\n"],
+    [259, 309, "// pgRowJSON is the encoding shared by a full read and a change read.\n"],
+]
+"backend/snapshot/changes.go" = [
+    [14, 14, ""],
+    [16, 16, ""],
+    [213, 739, ""],
+]
+"backend/syncer/credential.go" = [
+    [5, 5, ""],
+    [7, 10, ""],
+    [13, 13, ""],
+    [15, 15, ""],
+    [19, 37, "type Credentials struct {\n\tKeys *secretbox.Keyring\n"],
+    [40, 55, "// Source opens the password under the connector ID that was used to seal it.\n"],
+    [58, 64, "\tsecret, err := c.Keys.Open(conn.SecretCiphertext, conn.SecretKeyID, connector.SecretContext(conn.ID))\n\tif err != nil {\n\t\treturn src, fmt.Errorf(\"open connector %s credential: %w\", conn.ID, err)\n"],
+    [66, 70, "\tsrc.Secret = string(secret)\n"],
+    [73, 137, ""],
 ]
 
 [steps."05"]
-requires = ["filesource-budgetRead", "document-BlankMDX", "pdf-Text"]
 source = [
-    "backend/pkg/namewords/*",
-    "!backend/pkg/namewords/*_test.go",
-    "!backend/pkg/namewords/testdata/*",
-    "backend/plan/plan.go",
-    "backend/ports/*",
-    "backend/store/*",
-    "!backend/store/*_test.go",
-    "!backend/store/migrations/*",
-    "!backend/store/model/*",
-    "backend/store/model/foundry_review_decisions_test.go",
-    "backend/syncer/syncer.go",
-    "backend/syncer/credential.go",
-    "backend/syncer/documents.go",
-    "backend/syncer/documents_test.go",
-    "backend/syncer/syncer_test.go",
-    "backend/ontology/*",
+    "backend/connector/postgres_cdc.go",
+    "backend/connector/postgres_changes.go",
+    "backend/snapshot/changes_test.go",
+    "backend/snapshot/snapshot_test.go",
+]
+restore = [
+    "backend/connector/postgres.go",
+    "backend/snapshot/changes.go",
 ]
 
 [steps."06"]
-requires = ["store-claimLease", "syncer-readMode", "ontology-Validate", "model-FoundryNormName", "store-SetCurrentOntologyVersion"]
 source = [
-    "backend/pb/gen/go/ontology_agent/v1/*",
-    "backend/pb/gen/go/helix/foundryread/v1/*",
-    "backend/pb/proto/schemas.go",
-    "backend/pb/proto/ontology_agent/v1/README.md",
-    "backend/pb/proto/ontology_agent/v1/schema/VERSION",
-    "backend/pb/proto/ontology_agent/v1/schema/catalog.json",
-    "backend/pb/proto/ontology_agent/v1/schema/read_request.json",
-    "backend/pb/proto/ontology_agent/v1/schema/turn_request.json",
-    "backend/pb/proto/ontology_agent/v1/schema/turn_result.json",
-    "backend/pb/proto/ontology_agent/v1/schema/ingest_request.json",
-    "backend/pb/proto/ontology_agent/v1/schema/event.json",
-    "backend/ontologygen/*",
-    "!backend/ontologygen/*_test.go",
-    "backend/ontologyagent/*",
-    "!backend/ontologyagent/*_test.go",
-    "!backend/ontologyagent/testdata/*",
-    "backend/ontologyagent/contract_test.go",
-    "backend/ontologyagent/graph_test.go",
-    "backend/ontologyagent/models_test.go",
-    "backend/ontologyagent/ask_test.go",
-    "backend/ontologyagent/routes_test.go",
-    "backend/ontologyagent/key_test.go",
-    "backend/ontologyagent/generator_test.go",
-    "backend/ai/*",
-    "!backend/ai/*_test.go",
-]
-
-[steps."07"]
-requires = ["ontologyagent-TableSourceID", "ontologyagent-ParseDocumentRoutes", "ontologyagent-NewModelKey", "ontologyagent-LoadRefusal", "ontologyagent-Generator-Run"]
-source = [
-    "backend/pkg/helixgateway/*",
-    "backend/graphproxy/*",
-    "backend/boost/boost.go",
-    "backend/enrichment/*",
-    "!backend/enrichment/*_test.go",
-    "backend/workers/foundry-graph-worker/*",
-    "backend/ontologyagent/asking_test.go",
-]
-
-[steps."08"]
-requires = ["helixgateway-Query", "graphproxy-ServeHTTP", "graphproxy-ReadProxy-ServeHTTP", "ontologyagent-AskingQuery", "graphworker-fitsChangeFile", "graphworker-renewLease"]
-source = [
-    "backend/automation/*",
-    "!backend/automation/suggest/*",
-    "!backend/automation/example_test.go",
-    "backend/workers/foundry-heal-worker/*",
-    "!backend/workers/foundry-heal-worker/*_test.go",
-    "backend/access/grants_test.go",
-    "backend/store/model/foundry_heal_test.go",
-]
-
-[steps."09"]
-requires = ["heal-Finding-Next", "automation-topological", "access-Grants-Part"]
-source = [
-    "backend/services/foundry-read/*",
-    "backend/pb/proto/ontology_agent/v1/schema/title_request.json",
-    "backend/api/service.go",
-    "backend/api/deps.go",
-    "backend/api/actor.go",
-    "backend/api/preconditions.go",
-    "backend/api/ontologies.go",
-    "backend/api/review_decisions.go",
-    "backend/api/reviews.go",
-    "backend/api/review_labels.go",
-    "backend/api/reviews_test.go",
-    "backend/api/review_labels_test.go",
-    "backend/api/review_decisions_test.go",
-]
-
-[steps."10"]
-requires = ["foundryread-Read", "api-ListFoundryReviews", "api-foundryFactQuote"]
-source = [
-    "backend/dashboard/*",
-    "backend/agent/llm/*",
-    "!backend/agent/llm/*_test.go",
-    "backend/workers/foundry-ask-worker/*",
-    "!backend/workers/foundry-ask-worker/*_test.go",
-    "backend/workers/foundry-ask-worker/task_test.go",
-    "backend/workers/foundry-ask-worker/access_test.go",
-    "backend/pb/proto/ontology_agent/v1/schema/ask_request.json",
-    "backend/pb/proto/ontology_agent/v1/schema/ask_event.json",
-    "backend/pb/proto/ontology_agent/v1/schema/ask_result.json",
-    "backend/sample/*",
-    "!backend/sample/*_test.go",
-    "backend/automation/suggest/*",
-    "!backend/automation/suggest/*_test.go",
-    "backend/integration/*",
-    "!backend/integration/*_test.go",
-    "backend/integration/http_test.go",
-    "backend/local/integration.go",
-]
-
-[steps."11"]
-requires = ["askworker-run", "integration-serveHTTP", "dashboard-Public"]
-source = [
-    "backend/reminder/*",
-    "!backend/reminder/*_test.go",
-    "!backend/reminder/testdata/*",
-    "backend/pkg/keytoken/*",
-    "!backend/pkg/keytoken/*_test.go",
-    "backend/pb/gen/go/helix/foundry/directory/v1/*",
-    "backend/agent/*",
-    "!backend/agent/*_test.go",
-    "backend/connector/saas.go",
-    "backend/connector/linear.go",
-    "backend/connector/stripe.go",
-    "backend/connector/posthog.go",
-    "backend/connector/posthog_exports.go",
-    "backend/connector/github.go",
-    "backend/connector/granola.go",
-    "backend/connector/slack.go",
-    "backend/connector/google.go",
-    "backend/connector/databuddy.go",
-    "backend/api/*",
-    "!backend/api/*_test.go",
-    "backend/api/access_test.go",
+    "backend/access/access.go",
+    "backend/access/grants.go",
+    "backend/access/rules.go",
+    "backend/agent/action.go",
+    "backend/agent/ask.go",
+    "backend/agent/automation.go",
+    "backend/agent/display.go",
+    "backend/agent/events.go",
+    "backend/agent/host.go",
+    "backend/agent/llm/anthropic.go",
+    "backend/agent/llm/chat.go",
+    "backend/agent/llm/check.go",
+    "backend/agent/llm/converse.go",
+    "backend/agent/llm/llm.go",
+    "backend/agent/llm/ollama.go",
+    "backend/agent/llm/price.go",
+    "backend/agent/llm/responses.go",
+    "backend/agent/llm/wire.go",
+    "backend/agent/loop.go",
+    "backend/agent/prompt.go",
+    "backend/agent/sink.go",
+    "backend/agent/tools.go",
+    "backend/agent/transcript.go",
+    "backend/agent/workflows.go",
+    "backend/agentquestion/agentquestion.go",
+    "backend/ai/agent.go",
+    "backend/ai/catalog.go",
+    "backend/ai/copy.go",
+    "backend/ai/deployment.go",
+    "backend/ai/detect/detect.go",
+    "backend/ai/plan.go",
+    "backend/ai/resolve.go",
+    "backend/ai/reuse.go",
+    "backend/ai/seal.go",
+    "backend/ai/settings.go",
+    "backend/ai/validate.go",
+    "backend/api/access_members.go",
+    "backend/api/ai.go",
     "backend/api/ai_test.go",
+    "backend/api/aliases.go",
     "backend/api/connectors_test.go",
+    "backend/api/dashboards.go",
+    "backend/api/data_layouts.go",
+    "backend/api/document_sets.go",
     "backend/api/document_sets_test.go",
+    "backend/api/documents.go",
+    "backend/api/enrichment.go",
+    "backend/api/event_sources.go",
     "backend/api/event_sources_test.go",
+    "backend/api/load_documents.go",
+    "backend/api/loads.go",
+    "backend/api/ontologies.go",
     "backend/api/ontologies_test.go",
+    "backend/api/ontology.go",
+    "backend/api/ontology_generations.go",
     "backend/api/ontology_generations_test.go",
     "backend/api/ontology_test.go",
     "backend/api/plan_test.go",
+    "backend/api/questions.go",
     "backend/api/questions_test.go",
-    "backend/api/read_test.go",
-    "backend/api/workflows_test.go",
-    "backend/api/workflow_insights_test.go",
-    "backend/store/migrations/*",
-    "!backend/store/migrations/*_test.go",
-    "backend/local/*",
-    "!backend/local/*_test.go",
-    "!backend/local/directory/testdata/*",
-    "backend/workers/*",
-    "!backend/workers/*_test.go",
-    "backend/workers/foundry-ask-worker/assess_test.go",
-    "backend/workers/foundry-ask-worker/probe_test.go",
+    "backend/api/reminders.go",
+    "backend/api/sign_ins.go",
+    "backend/api/workflows.go",
+    "backend/automation/action.go",
+    "backend/automation/request.go",
+    "backend/automation/run.go",
+    "backend/automation/spec.go",
+    "backend/automation/suggest/fill.go",
+    "backend/automation/suggest/parse.go",
+    "backend/automation/suggest/prompt.go",
+    "backend/automation/suggest/suggest.go",
+    "backend/automation/suggest/version.go",
+    "backend/automation/trigger.go",
+    "backend/connector/documents.go",
+    "backend/connector/events.go",
+    "backend/connector/s3.go",
+    "backend/connector/s3_access.go",
+    "backend/connector/s3_changes.go",
+    "backend/connector/saas.go",
+    "backend/connector/stripe.go",
+    "backend/connector/stripe_changes.go",
+    "backend/dashboard/question.go",
+    "backend/dashboard/snapshot.go",
+    "backend/dashboard/spec.go",
+    "backend/document/document.go",
+    "backend/document/mdx.go",
+    "backend/document/read/bomb_test.go",
+    "backend/document/read/json.go",
+    "backend/document/read/pdf.go",
+    "backend/document/read/pdf_fixtures_test.go",
+    "backend/document/read/pdf_test.go",
+    "backend/document/read/read.go",
+    "backend/document/read/read_test.go",
+    "backend/document/read/table.go",
+    "backend/events/budget.go",
+    "backend/events/caps.go",
+    "backend/events/encode.go",
+    "backend/events/envelope.go",
+    "backend/events/isize.go",
+    "backend/events/key.go",
+    "backend/events/render.go",
+    "backend/events/replay.go",
+    "backend/events/schema.go",
+    "backend/events/window.go",
+    "backend/filesource/budget.go",
+    "backend/filesource/compress.go",
+    "backend/filesource/csv.go",
+    "backend/filesource/errors.go",
+    "backend/filesource/format.go",
+    "backend/filesource/json.go",
+    "backend/filesource/layout.go",
+    "backend/filesource/normalize.go",
+    "backend/filesource/parquet.go",
+    "backend/filesource/sample.go",
+    "backend/filesource/schema.go",
+    "backend/filesource/table.go",
+    "backend/integration/agent.go",
+    "backend/integration/errors.go",
+    "backend/integration/foundry.go",
+    "backend/integration/foundry_actions.go",
+    "backend/integration/foundry_agent_runtime.go",
+    "backend/integration/foundry_ai.go",
+    "backend/integration/foundry_automations.go",
+    "backend/integration/foundry_connect.go",
+    "backend/integration/foundry_context.go",
+    "backend/integration/foundry_dashboards.go",
+    "backend/integration/foundry_event_sources.go",
+    "backend/integration/foundry_sample.go",
+    "backend/integration/foundry_schema.go",
+    "backend/integration/foundry_sign_ins.go",
+    "backend/integration/foundry_workflows.go",
+    "backend/integration/helpers.go",
+    "backend/integration/http.go",
+    "backend/integration/service.go",
+    "backend/local/agent_host.go",
+    "backend/local/agent_session.go",
+    "backend/local/directory/agent_hosts.go",
+    "backend/local/directory/confirmations.go",
+    "backend/local/directory/migrations/00002_mcp_confirmations.sql",
+    "backend/local/directory/migrations/00003_agent_hosts.sql",
+    "backend/local/discovery.go",
+    "backend/local/discovery_types.go",
+    "backend/local/integration.go",
+    "backend/local/ports.go",
+    "backend/ontology/ontology.go",
+    "backend/ontologyagent/ask.go",
+    "backend/ontologyagent/asking.go",
+    "backend/ontologyagent/assess.go",
+    "backend/ontologyagent/audit.go",
+    "backend/ontologyagent/changes.go",
+    "backend/ontologyagent/client.go",
+    "backend/ontologyagent/clues.go",
+    "backend/ontologyagent/compare.go",
+    "backend/ontologyagent/contract.go",
+    "backend/ontologyagent/documents.go",
+    "backend/ontologyagent/generator.go",
+    "backend/ontologyagent/graph.go",
+    "backend/ontologyagent/key.go",
+    "backend/ontologyagent/models.go",
+    "backend/ontologyagent/probe.go",
+    "backend/ontologyagent/read.go",
+    "backend/ontologyagent/revise.go",
+    "backend/ontologyagent/routes.go",
+    "backend/ontologyagent/testdata/README.md",
+    "backend/ontologyagent/testdata/revise-budget.json",
+    "backend/ontologyagent/testdata/revise-entities.json",
+    "backend/ontologyagent/testdata/revise-measured.json",
+    "backend/ontologyagent/testdata/revise-no-load.json",
+    "backend/ontologyagent/testdata/revise-refused.json",
+    "backend/ontologyagent/testdata/revise-request.json",
+    "backend/ontologygen/result.go",
+    "backend/ontologygen/title.go",
+    "backend/pb/gen/go/helix/foundry/v1/events.pb.go",
+    "backend/pb/gen/go/helix/foundry/v1/events_grpc.pb.go",
+    "backend/pb/gen/go/helix/foundryread/v1/foundryread.pb.go",
+    "backend/pb/gen/go/helix/foundryread/v1/foundryread_grpc.pb.go",
+    "backend/pb/gen/go/ontology_agent/v1/agent.pb.go",
+    "backend/pb/gen/go/ontology_agent/v1/agent_grpc.pb.go",
+    "backend/pb/proto/ontology_agent/v1/README.md",
+    "backend/pb/proto/ontology_agent/v1/agent.proto",
+    "backend/pb/proto/ontology_agent/v1/schema/VERSION",
+    "backend/pb/proto/ontology_agent/v1/schema/ask_event.json",
+    "backend/pb/proto/ontology_agent/v1/schema/ask_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/ask_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/assess_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/assess_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/audit_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/audit_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/catalog.json",
+    "backend/pb/proto/ontology_agent/v1/schema/check_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/check_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/clues_event.json",
+    "backend/pb/proto/ontology_agent/v1/schema/clues_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/compare_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/compare_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/delete_load_event.json",
+    "backend/pb/proto/ontology_agent/v1/schema/delete_load_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/delete_load_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/event.json",
+    "backend/pb/proto/ontology_agent/v1/schema/extract_event.json",
+    "backend/pb/proto/ontology_agent/v1/schema/extract_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/extract_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/ingest_event.json",
+    "backend/pb/proto/ontology_agent/v1/schema/ingest_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/ingest_result.json",
     "backend/pb/proto/ontology_agent/v1/schema/probe_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/probe_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/read_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/read_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/revise_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/revise_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/title_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/title_result.json",
+    "backend/pb/proto/ontology_agent/v1/schema/turn_request.json",
+    "backend/pb/proto/ontology_agent/v1/schema/turn_result.json",
+    "backend/pb/proto/schemas.go",
+    "backend/pkg/keytoken/token.go",
+    "backend/pkg/namewords/incb.go",
+    "backend/pkg/namewords/namewords.go",
+    "backend/reminder/reminder.go",
+    "backend/sample/acme.json",
+    "backend/sample/acme/Acme Corp plans and pricing 2026.md",
+    "backend/sample/acme/Brightmoor Facilities order form.pdf",
+    "backend/sample/acme/Brightmoor renewal call 2026-10-21.md",
+    "backend/sample/acme/Halvorsen Freight master agreement.pdf",
+    "backend/sample/acme/Halvorsen expansion call 2026-10-06.md",
+    "backend/sample/acme/Incident report 2026-10-07 dispatch sync.md",
+    "backend/sample/acme/Pinecrest Home Health order form.pdf",
+    "backend/sample/acme/Pinecrest QBR 2026-09-15.md",
+    "backend/sample/acme/Sable Solar escalation 2026-10-08.md",
+    "backend/sample/rds-ca.pem",
+    "backend/sample/sample.go",
+    "backend/store/boosts.go",
+    "backend/store/connector_accounts.go",
+    "backend/store/connector_documents.go",
+    "backend/store/connector_sign_ins.go",
+    "backend/store/foundry_access.go",
+    "backend/store/foundry_agent.go",
+    "backend/store/foundry_ai.go",
+    "backend/store/foundry_automation_suggestions.go",
+    "backend/store/foundry_automation_workflows.go",
+    "backend/store/foundry_automations.go",
+    "backend/store/foundry_dashboards.go",
+    "backend/store/foundry_data_layouts.go",
+    "backend/store/foundry_directory_teams.go",
+    "backend/store/foundry_document_reads.go",
+    "backend/store/foundry_document_removals.go",
+    "backend/store/foundry_document_set_spend.go",
+    "backend/store/foundry_document_sets.go",
+    "backend/store/foundry_documents.go",
+    "backend/store/foundry_enrichment.go",
+    "backend/store/foundry_event_sources.go",
+    "backend/store/foundry_graph_jobs.go",
+    "backend/store/foundry_heal.go",
+    "backend/store/foundry_loads.go",
+    "backend/store/foundry_notifications.go",
+    "backend/store/foundry_ontologies.go",
+    "backend/store/foundry_questions.go",
+    "backend/store/foundry_reminders.go",
+    "backend/store/foundry_resends.go",
+    "backend/store/foundry_review_decisions.go",
+    "backend/store/foundry_review_labels.go",
+    "backend/store/foundry_teams.go",
+    "backend/store/foundry_workflows.go",
+    "backend/store/migrations/20261102000000_foundry_enrichment.sql",
+    "backend/store/migrations/20261103000000_foundry_connector_documents.sql",
+    "backend/store/migrations/20261105000000_foundry_event_sources.sql",
+    "backend/store/migrations/20261106000000_foundry_document_set_spend.sql",
+    "backend/store/migrations/20261107000000_foundry_ai.sql",
+    "backend/store/migrations/20261108000000_foundry_graph_apply.sql",
+    "backend/store/migrations/20261109000000_foundry_notifications.sql",
+    "backend/store/migrations/20261110000000_foundry_access_inputs.sql",
+    "backend/store/migrations/20261111000000_foundry_access_grants.sql",
+    "backend/store/migrations/20261112000000_foundry_access_members.sql",
+    "backend/store/migrations/20261113000000_foundry_connector_sign_ins.sql",
+    "backend/store/migrations/20261114000000_foundry_heal_findings.sql",
+    "backend/store/migrations/20261115000000_foundry_review_release.sql",
+    "backend/store/migrations/20261116000000_foundry_directory_teams.sql",
+    "backend/store/migrations/20261117000000_foundry_load_resends.sql",
+    "backend/store/migrations/20261118000000_foundry_review_reject.sql",
+    "backend/store/migrations/20261119000000_foundry_reminders.sql",
+    "backend/store/migrations/20261120000000_foundry_workflows.sql",
+    "backend/store/migrations/20261121000000_foundry_workflow_run_assessments.sql",
+    "backend/store/migrations/20261122000000_foundry_access_workflows_off.sql",
+    "backend/store/migrations/20261123000000_foundry_workflow_runs_started_idx.sql",
+    "backend/store/migrations/20261124000000_foundry_review_queue.sql",
+    "backend/store/migrations/20261125000000_foundry_load_withdraw.sql",
+    "backend/store/migrations/20261126000000_foundry_load_withdraw_written.sql",
+    "backend/store/migrations/20261127000000_foundry_load_jobs_writing_idx.sql",
+    "backend/store/migrations/20261128000000_foundry_load_jobs_indexes_pending_since.sql",
+    "backend/store/migrations/20261129000000_foundry_load_extraction_names.sql",
+    "backend/store/migrations/20261130000000_foundry_decision_name_keys.sql",
+    "backend/store/migrations/20261130100000_foundry_generation_questions.sql",
+    "backend/store/migrations/20261130110000_foundry_agent.sql",
+    "backend/store/migrations/20261201000000_foundry_dashboards.sql",
+    "backend/store/migrations/20261202000000_foundry_automations.sql",
+    "backend/store/migrations/20261202100000_foundry_generation_status_check.sql",
+    "backend/store/migrations/20261203000000_foundry_automation_workflows.sql",
+    "backend/store/migrations/20261204000000_foundry_automation_suggestions.sql",
+    "backend/store/migrations/20261205000000_foundry_automation_causes.sql",
+    "backend/store/migrations/20261206000000_foundry_agent_thread_grants.sql",
+    "backend/store/migrations/20261207000000_foundry_automation_suggestion_kinds.sql",
+    "backend/store/migrations/20261208000000_foundry_document_causes.sql",
+    "backend/store/migrations/20261209000000_foundry_dashboard_link_controls.sql",
+    "backend/store/migrations/foundry_connector_schedules.go",
+    "backend/store/migrations/foundry_document_reads.go",
+    "backend/store/migrations/foundry_workspace_documents.go",
+    "backend/store/model/connector_sign_in.go",
+    "backend/store/model/foundry.go",
+    "backend/store/model/foundry_access.go",
+    "backend/store/model/foundry_agent.go",
+    "backend/store/model/foundry_ai.go",
+    "backend/store/model/foundry_automation.go",
+    "backend/store/model/foundry_automation_suggestions.go",
+    "backend/store/model/foundry_dashboard.go",
+    "backend/store/model/foundry_enrichment.go",
+    "backend/store/model/foundry_event_sources.go",
+    "backend/store/model/foundry_heal.go",
+    "backend/store/model/foundry_notifications.go",
+    "backend/store/model/foundry_question.go",
+    "backend/store/model/foundry_reads.go",
+    "backend/store/model/foundry_reminders.go",
+    "backend/store/model/foundry_resends.go",
+    "backend/store/model/foundry_review_decisions.go",
+    "backend/store/model/foundry_review_labels.go",
+    "backend/store/model/foundry_team.go",
+    "backend/store/model/foundry_workflow.go",
+    "backend/store/model/ontology.go",
+    "backend/store/model/ontology_generation.go",
+    "backend/store/ontology_generations.go",
+    "backend/store/ontology_versions.go",
+    "backend/store/outbox.go",
+    "backend/store/unimplemented.go",
+    "backend/syncer/documents.go",
+    "backend/workers/foundry-document-worker/metrics.go",
+    "backend/workers/foundry-document-worker/task.go",
+    "backend/workers/foundry-document-worker/task_test.go",
+    "backend/workers/foundry-sync-worker/accounts.go",
+    "backend/workers/foundry-sync-worker/purge_events.go",
+]
+restore = [
+    "backend/api/access.go",
+    "backend/api/connector_syncs.go",
+    "backend/api/deps.go",
+    "backend/api/plan.go",
+    "backend/cmd/foundry/config.go",
+    "backend/connector/changes.go",
+    "backend/connector/database.go",
+    "backend/local/auth.go",
+    "backend/local/directory/service.go",
+    "backend/local/methods.go",
+    "backend/ports/ports.go",
+    "backend/store/connector_syncs.go",
+    "backend/store/connectors.go",
+    "backend/store/store.go",
+    "backend/syncer/credential.go",
+    "backend/syncer/syncer.go",
+    "backend/workers/foundry-sync-worker/task.go",
+]
+
+[steps."06".changes]
+"backend/api/connectors.go" = [
+    [364, 388, ""],
+    [560, 597, ""],
+    [600, 601, ""],
+    [649, 709, ""],
+]
+"backend/api/document_sets_test.go" = [
+    [7, 7, ""],
+    [558, 671, ""],
+]
+"backend/api/event_sources_test.go" = [
+    [7, 8, ""],
+    [23, 23, ""],
+    [25, 25, ""],
+    [28, 28, ""],
+    [31, 31, ""],
+    [34, 35, ""],
+    [624, 1379, ""],
+    [1406, 2134, ""],
+    [2147, 2320, ""],
+]
+"backend/api/loads.go" = [
+    [14, 14, ""],
+    [32, 91, ""],
+]
+"backend/api/ontologies_test.go" = [
+    [20, 20, ""],
+    [818, 1075, ""],
+    [1739, 2226, ""],
+    [2239, 2295, ""],
+    [2297, 2302, ""],
+]
+"backend/api/ontology_generations.go" = [
+    [5, 5, ""],
+    [9, 9, ""],
+    [18, 18, ""],
+    [20, 22, ""],
+    [71, 294, ""],
+]
+"backend/api/ontology_test.go" = [
+    [6, 7, ""],
+    [13, 14, ""],
+    [16, 17, ""],
+    [162, 366, ""],
+]
+"backend/api/plan_test.go" = [
+    [5, 11, ""],
+    [14, 14, ""],
+    [85, 262, ""],
+]
+"backend/api/questions.go" = [
+    [52, 64, ""],
+]
+"backend/api/questions_test.go" = [
+    [5, 5, ""],
+    [7, 8, ""],
+    [17, 19, ""],
+    [149, 425, ""],
+]
+"backend/api/service.go" = [
+    [31, 30, "\tfoundryv1.UnimplementedFoundryServiceServer\n"],
+]
+"backend/cmd/foundry/foundry.yaml" = [
+    [43, 43, "          kinds: [stripe, events, postgres, s3]\n"],
+]
+"backend/cmd/foundry/run.go" = [
+    [42, 42, ""],
+    [44, 46, ""],
+    [48, 50, ""],
+    [70, 70, ""],
+    [73, 75, ""],
+    [77, 88, ""],
+    [361, 369, ""],
+]
+"backend/config/config.go" = [
+    [1464, 1465, "\tfree := []string{\"stripe\", \"events\"}\n\tevery := append(slices.Clone(free), \"postgres\", \"s3\")\n"],
+]
+"backend/connector/connector.go" = [
+    [5, 4, "\t\"crypto/sha256\"\n"],
+    [315, 317, "\treturn NewCatalogOf(\n"],
+    [319, 328, ""],
+    [330, 331, "\t\tnewS3Kind(endpoints, guard, s3),\n"],
+    [333, 333, "\t)\n"],
+    [423, 422, "\nfunc idHash(id string) [16]byte {\n\tsum := sha256.Sum256([]byte(id))\n\treturn [16]byte(sum[:16])\n}\n"],
+]
+
+[steps."07"]
+source = [
+    "backend/boost/boost.go",
+    "backend/graphproxy/graphproxy.go",
+    "backend/graphproxy/readonly.go",
+    "backend/ontology/ontology_test.go",
+    "backend/ontologyagent/ask_test.go",
+    "backend/ontologyagent/asking_test.go",
+    "backend/ontologyagent/audit_test.go",
+    "backend/ontologyagent/changes_test.go",
+    "backend/ontologyagent/clues_test.go",
+    "backend/ontologyagent/contract_test.go",
+    "backend/ontologyagent/contracttest/contracttest.go",
+    "backend/ontologyagent/export_test.go",
+    "backend/ontologyagent/generator_ai_test.go",
+    "backend/ontologyagent/generator_test.go",
+    "backend/ontologyagent/graph_test.go",
+    "backend/ontologyagent/key_test.go",
+    "backend/ontologyagent/models_test.go",
+    "backend/ontologyagent/new_sources_test.go",
+    "backend/ontologyagent/read_test.go",
+    "backend/ontologyagent/revise_test.go",
+    "backend/ontologyagent/routes_test.go",
+    "backend/workers/foundry-ontology-worker/metrics.go",
+    "backend/workers/foundry-ontology-worker/revise.go",
     "backend/workers/foundry-ontology-worker/revise_test.go",
+    "backend/workers/foundry-ontology-worker/task.go",
     "backend/workers/foundry-ontology-worker/task_test.go",
-    "backend/cmd/foundry/*",
-    "!backend/cmd/foundry/*_test.go",
-    "backend/cmd/foundry/config_test.go",
-    "backend/cmd/foundry/front_test.go",
-    "backend/cmd/foundry/run_test.go",
-    "backend/cmd/foundry/secrets_test.go",
-    "local/*",
+]
+restore = [
+    "backend/api/ontology_generations.go",
+]
+
+[steps."07".changes]
+"backend/api/ontologies_test.go" = [
+    [20, 20, ""],
+    [1039, 1075, ""],
+    [1739, 2226, ""],
+    [2239, 2295, ""],
+    [2297, 2302, ""],
+]
+"backend/api/ontology_generations_test.go" = [
+    [5, 5, ""],
+    [20, 20, ""],
+    [23, 23, ""],
+    [602, 716, ""],
+    [721, 962, ""],
+    [966, 984, ""],
+    [988, 1043, ""],
+]
+"backend/cmd/foundry/run.go" = [
+    [42, 42, ""],
+    [44, 46, ""],
+    [48, 49, ""],
+    [70, 70, ""],
+    [74, 75, ""],
+    [77, 88, ""],
+    [361, 369, ""],
+]
+
+[steps."08"]
+source = [
+    "backend/enrichment/client.go",
+    "backend/enrichment/files.go",
+    "backend/enrichment/gate.go",
+    "backend/enrichment/load.go",
+    "backend/enrichment/metrics.go",
+    "backend/enrichment/people.go",
+    "backend/enrichment/plan.go",
+    "backend/enrichment/step.go",
+    "backend/enrichment/sweep.go",
+    "backend/graphproxy/graphproxy_test.go",
+    "backend/graphproxy/readonly_test.go",
+    "backend/workers/foundry-graph-worker/apply_test.go",
+    "backend/workers/foundry-graph-worker/boost.go",
+    "backend/workers/foundry-graph-worker/changes.go",
+    "backend/workers/foundry-graph-worker/changes_test.go",
+    "backend/workers/foundry-graph-worker/compare_test.go",
+    "backend/workers/foundry-graph-worker/decisions.go",
+    "backend/workers/foundry-graph-worker/enrichment_test.go",
+    "backend/workers/foundry-graph-worker/metrics.go",
+    "backend/workers/foundry-graph-worker/names_test.go",
+    "backend/workers/foundry-graph-worker/removals_test.go",
+    "backend/workers/foundry-graph-worker/resend_test.go",
+    "backend/workers/foundry-graph-worker/run.go",
+    "backend/workers/foundry-graph-worker/task.go",
+    "backend/workers/foundry-graph-worker/task_test.go",
+]
+restore = [
+    "backend/api/loads.go",
+]
+
+[steps."08".changes]
+"backend/api/ontologies_test.go" = [
+    [1037, 1073, ""],
+    [2239, 2295, ""],
+    [2297, 2302, ""],
+]
+"backend/cmd/foundry/run.go" = [
+    [42, 42, ""],
+    [44, 46, ""],
+    [49, 49, ""],
+    [70, 70, ""],
+    [75, 75, ""],
+    [77, 88, ""],
+    [361, 369, ""],
+]
+
+[steps."09"]
+source = [
+    "backend/api/read.go",
+    "backend/api/read_test.go",
+    "backend/services/foundry-read/read.go",
+    "backend/services/foundry-read/read_test.go",
+    "backend/services/foundry-read/service.go",
+    "backend/services/foundry-read/title.go",
+    "backend/services/foundry-read/title_test.go",
+]
+
+[steps."09".changes]
+"backend/cmd/foundry/run.go" = [
+    [44, 46, ""],
+    [49, 49, ""],
+    [75, 75, ""],
+    [77, 88, ""],
+    [361, 369, ""],
+]
+
+[steps."10"]
+source = [
+    "backend/api/review_decisions.go",
+    "backend/api/review_decisions_test.go",
+    "backend/api/review_labels.go",
+    "backend/api/review_labels_test.go",
+    "backend/api/reviews.go",
+    "backend/api/reviews_test.go",
+    "backend/workers/foundry-automation-worker/metrics.go",
+    "backend/workers/foundry-automation-worker/task.go",
+    "backend/workers/foundry-heal-worker/metrics.go",
+    "backend/workers/foundry-heal-worker/run.go",
+    "backend/workers/foundry-heal-worker/task.go",
+    "backend/workers/foundry-heal-worker/task_test.go",
+]
+
+[steps."10".changes]
+"backend/api/review_labels_test.go" = [
+    [5, 6, ""],
+    [11, 13, ""],
+    [15, 15, ""],
+    [83, 168, ""],
+    [204, 287, ""],
+    [292, 387, ""],
+    [392, 422, ""],
+    [425, 445, ""],
+]
+"backend/api/reviews_test.go" = [
+    [6, 6, ""],
+    [11, 12, ""],
+    [17, 17, ""],
+    [109, 143, ""],
+    [146, 216, ""],
+]
+"backend/cmd/foundry/run.go" = [
+    [44, 45, ""],
+    [75, 75, ""],
+    [81, 84, ""],
+    [364, 366, ""],
+]
+
+[steps."11"]
+source = [
+    "backend/workers/foundry-ask-worker/access_test.go",
+    "backend/workers/foundry-ask-worker/metrics.go",
+    "backend/workers/foundry-ask-worker/probe.go",
+    "backend/workers/foundry-ask-worker/probe_ollama_test.go",
+    "backend/workers/foundry-ask-worker/probe_test.go",
+    "backend/workers/foundry-ask-worker/run.go",
+    "backend/workers/foundry-ask-worker/task.go",
+    "backend/workers/foundry-ask-worker/task_test.go",
+]
+restore = [
+    "backend/api/questions.go",
+    "backend/api/questions_test.go",
+]
+
+[steps."11".changes]
+"backend/cmd/foundry/run.go" = [
+    [44, 44, ""],
+    [81, 84, ""],
+    [364, 366, ""],
+]
+"backend/workers/foundry-ask-worker/task.go" = [
+    [88, 94, "\tcloseFn    func() error\n\tworkerID   string\n\tnow        func() time.Time\n\tworker     tasks.Worker\n"],
+    [146, 149, ""],
+    [174, 178, ""],
 ]
 
 [steps."12"]
-requires = ["assess-attempt", "api-insightTotals", "probe-probe", "revise-run", "foundry-main", "foundry-run", "foundry-openDB", "foundry-serve"]
-source = [
-    "backend/*",
-    "contract/*",
-    "examples/*",
-    "Dockerfile", ".dockerignore", ".env.example", ".node-version",
-    "package.json", "pnpm-lock.yaml", "next.config.ts",
-    "postcss.config.mjs", "tsconfig.json",
-    "public/*", "scripts/*", "src/*", "agent-host/*",
-]
-
-[[shims]]
-file = "backend/connector/connector.go"
-until = "12"
-lines = [313, 334]
-body = """func NewCatalog(endpoints Endpoints, guard Guard, s3 S3Options, pushed EventsOptions) *Catalog {
-	return &Catalog{kinds: []Kind{
-		&postgresKind{guard: guard},
-		newS3Kind(endpoints, guard, s3),
-		&eventsKind{pushed},
-	}}
-}
-"""
-
-[[shims]]
-file = "backend/api/ontologies.go"
-until = "11"
-lines = [28, 256]
-body = """"""
-
-[[shims]]
-file = "backend/api/ontologies.go"
-until = "11"
-lines = [272, 343]
-body = """func (s *Service) loadOntologyVersion(ctx context.Context, ontologyID, versionID string) (*foundrymodel.OntologyVersion, error) {
-	if versionID == "" {
-		return nil, status.Error(codes.InvalidArgument, "version id is required")
-	}
-	v, err := s.deps.DB.GetOntologyVersion(ctx, ontologyID, versionID)
-	if errors.Is(err, foundrystore.ErrNotFound) {
-		return nil, status.Error(codes.NotFound, "ontology version not found")
-	}
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "get ontology version: %v", err)
-	}
-	return v, nil
-}
-
-func foundryExtractionProto(e *foundrymodel.FoundryDocumentExtraction) *foundryv1.FoundryDocumentExtraction {
-	if e == nil {
-		return nil
-	}
-	c := e.Counts
-	out := &foundryv1.FoundryDocumentExtraction{
-		Status: string(e.Status), DuplicateOf: e.DuplicateOf, Sections: int32(c.Sections), Entities: int32(c.Entities),
-		Mentions: int32(c.Mentions), Facts: int32(c.Facts), Reviews: int32(c.Reviews), UsdMicros: e.USDMicros,
-		FinishedAt:            timestamppb.New(e.FinishedAt),
-		Attributes:            int32(c.Attributes),
-		AttributeReviews:      int32(c.AttributeReviews),
-		PropConflicts:         int32(c.PropConflicts),
-		Created:               int32(c.Created),
-		IdentifiersUnverified: int32(c.IdentifiersUnverified),
-		AttributesOverEntries: int32(c.AttributesOverEntries),
-		ResolvedUser:          int32(c.ResolvedUser),
-		ResolvedAdjudicated:   int32(c.ResolvedAdjudicated),
-		ResolvedIdentifier:    int32(c.ResolvedIdentifier),
-		ResolvedName:          int32(c.ResolvedName),
-		ResolvedAlias:         int32(c.ResolvedAlias),
-		ResolvedCreated:       int32(c.ResolvedCreated),
-		ResolvedCarried:       int32(c.ResolvedCarried),
-	}
-	for _, n := range e.Names {
-		name := &foundryv1.FoundryDocumentName{Decision: string(n.Decision), Type: n.Type, NormName: n.NormName, DecisionId: n.DecisionID,
-			Outcome: string(n.Outcome)}
-		if n.Reason != "" {
-			reason := string(n.Reason)
-			name.Reason = &reason
-		}
-		out.Names = append(out.Names, name)
-	}
-	if e.Error != nil {
-		out.Error = &foundryv1.FoundryExtractionError{Code: string(e.Error.Code), Retryable: e.Error.Retryable}
-	}
-	return out
-}
-"""
-
-[[shims]]
-file = "backend/api/reviews_test.go"
-until = "11"
-lines = [214, 216]
-body = """		t.Fatalf("another ontology: %v", err)
-	}
-}
-
-func ptr[T any](v T) *T { return &v }
-"""
-
-[[shims]]
-file = "backend/connector/events.go"
-until = "11"
-lines = [743, 745]
-body = """func corruptBatch(seq int64, err error) error {
-	return invalid("batch %d of this source can't be read: %v", seq, err)
-}
-
-func orEmpty(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return json.RawMessage(`{}`)
-	}
-	return raw
-}
-"""
-
-[[shims]]
-file = "backend/connector/s3_changes.go"
-until = "11"
-lines = [210, 211]
-body = """	return "", nil
-}
-
-func idHash(id string) [16]byte {
-	sum := sha256.Sum256([]byte(id))
-	return [16]byte(sum[:16])
-}
-"""
-
-[[shims]]
-file = "backend/api/deps.go"
-until = "11"
-lines = [48, 61]
-body = """}
-"""
-
-[[shims]]
-file = "backend/api/service.go"
-until = "11"
-lines = [34, 42]
-body = """}
-"""
-
-[[shims]]
-file = "backend/api/service.go"
-until = "11"
-lines = [63, 89]
-body = """	GenerationTitles *ontologygen.Titler
-	FoundryRead      foundryreadv1.FoundryReadClient
-	Databases        ports.Databases
-	Graph            ports.GraphReader
-	People           ports.People
-	Accounts         ports.ProviderAccounts
-	LocalAI          *detect.Detector
-}
-"""
-
-[[shims]]
-file = "backend/api/service.go"
-until = "11"
-lines = [120, 150]
-body = """		AI: aiDeployment, AIPlans: ai.NewPlans(d.Plans), Databases: d.Databases, Graph: d.Graph, People: d.People, Accounts: d.Accounts,
-		LocalAI: d.LocalAI,
-	}}
-	if addr := cfg.Read.Address; addr != "" {
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			return nil, fmt.Errorf("api: foundry-read client for %s: %w", addr, err)
-		}
-		s.foundryRead, s.deps.FoundryRead = conn, foundryreadv1.NewFoundryReadClient(conn)
-	}
-	s.deps.GenerationTitles = ontologygen.NewTitler(s.deps.FoundryRead, d.Logger)
-	return s, nil
-}
-"""
-
-[[shims]]
-file = "backend/local/integration.go"
-until = "11"
-lines = [35, 144]
-body = """// IntegrationHandler and LocalService are wired in chapter 11 once all backend services are ready.
-"""
-
-[[shims]]
-file = "backend/local/integration.go"
-until = "11"
-lines = [176, 238]
-body = """"""
-
-[[edits]]
-name = "tasks-Tick"
-chapter = "02"
-file = "backend/server/tasks/worker.go"
-lines = [89, 101]
-starter = "func Tick(ctx context.Context, interval time.Duration, fn func(context.Context)) {\n\t// Implement tasks-Tick in chapter 02.\n\tpanic(\"implement tasks-Tick in chapter 02\")\n}\n"
-
-[[edits]]
-name = "secretbox-NewKeyring"
-chapter = "03"
-file = "backend/pkg/secretbox/secretbox.go"
-lines = [31, 54]
-starter = "func NewKeyring(current string, keys map[string][]byte) (*Keyring, error) {\n\t// Implement secretbox-NewKeyring in chapter 03.\n\tpanic(\"implement secretbox-NewKeyring in chapter 03\")\n}\n"
-
-[[edits]]
-name = "secretbox-Seal"
-chapter = "03"
-file = "backend/pkg/secretbox/secretbox.go"
-lines = [59, 66]
-starter = "func (k *Keyring) Seal(plaintext []byte, context string) (sealed []byte, keyID string, err error) {\n\t// Implement secretbox-Seal in chapter 03.\n\tpanic(\"implement secretbox-Seal in chapter 03\")\n}\n"
-
-[[edits]]
-name = "secretbox-Open"
-chapter = "03"
-file = "backend/pkg/secretbox/secretbox.go"
-lines = [69, 79]
-starter = "func (k *Keyring) Open(sealed []byte, keyID, context string) ([]byte, error) {\n\t// Implement secretbox-Open in chapter 03.\n\tpanic(\"implement secretbox-Open in chapter 03\")\n}\n"
-
-[[edits]]
-name = "guard-permits"
-chapter = "03"
-file = "backend/connector/guard.go"
-lines = [49, 68]
-starter = "func (g Guard) permits(addr netip.Addr) bool {\n\t// Implement guard-permits in chapter 03.\n\tpanic(\"implement guard-permits in chapter 03\")\n}\n"
-
-[[edits]]
-name = "guard-DialContext"
-chapter = "03"
-file = "backend/connector/guard.go"
-lines = [99, 118]
-starter = "func (g Guard) DialContext(ctx context.Context, network, address string) (net.Conn, error) {\n\t// Implement guard-DialContext in chapter 03.\n\tpanic(\"implement guard-DialContext in chapter 03\")\n}\n"
-
-[[edits]]
-name = "postgres-SourceSnapshot"
-chapter = "03"
-file = "backend/connector/postgres.go"
-lines = [276, 306]
-starter = "func (k *postgresKind) SourceSnapshot(ctx context.Context, src Source) (SourceSnapshot, error) {\n\t// Implement postgres-SourceSnapshot in chapter 03.\n\tpanic(\"implement postgres-SourceSnapshot in chapter 03\")\n}\n"
-
-[[edits]]
-name = "postgres-pgCopyRows"
-chapter = "03"
-file = "backend/connector/postgres.go"
-lines = [349, 368]
-starter = "func pgCopyRows(ctx context.Context, tx pgx.Tx, schema, table string, w RowWriter) error {\n\t// Implement postgres-pgCopyRows in chapter 03.\n\tpanic(\"implement postgres-pgCopyRows in chapter 03\")\n}\n"
-
-[[edits]]
-name = "snapshot-Digest"
-chapter = "03"
-file = "backend/snapshot/changes.go"
-lines = [129, 143]
-starter = "func Digest(pairs []Pair, keyed bool) []byte {\n\t// Implement snapshot-Digest in chapter 03.\n\tpanic(\"implement snapshot-Digest in chapter 03\")\n}\n"
-
-[[edits]]
-name = "snapshot-Compare"
-chapter = "03"
-file = "backend/snapshot/changes.go"
-lines = [299, 373]
-starter = "func Compare(prevPath string, w *Writer, windowed bool, batch *BatchWriter) (Counts, error) {\n\t// Implement snapshot-Compare in chapter 03.\n\tpanic(\"implement snapshot-Compare in chapter 03\")\n}\n"
-
-[[edits]]
-name = "filesource-budgetRead"
-chapter = "04"
-file = "backend/filesource/budget.go"
-lines = [45, 67]
-starter = "func (b *budgetReader) Read(p []byte) (int, error) {\n\t// Implement filesource-budgetRead in chapter 04.\n\tpanic(\"implement filesource-budgetRead in chapter 04\")\n}\n"
-
-[[edits]]
-name = "filesource-join"
-chapter = "04"
-file = "backend/filesource/schema.go"
-lines = [59, 75]
-starter = "func join(a, b Type) Type {\n\t// Implement filesource-join in chapter 04.\n\tpanic(\"implement filesource-join in chapter 04\")\n}\n"
-
-[[edits]]
-name = "document-BlankMDX"
-chapter = "04"
-file = "backend/document/mdx.go"
-lines = [30, 34]
-starter = "func BlankMDX(src []byte) []byte {\n\t// Implement document-BlankMDX in chapter 04.\n\tpanic(\"implement document-BlankMDX in chapter 04\")\n}\n"
-
-[[edits]]
-name = "document-mdxBlanker-run"
-chapter = "04"
-file = "backend/document/mdx.go"
-lines = [49, 66]
-starter = "func (b *mdxBlanker) run() {\n\t// Implement document-mdxBlanker-run in chapter 04.\n\tpanic(\"implement document-mdxBlanker-run in chapter 04\")\n}\n"
-
-[[edits]]
-name = "pdf-Text"
-chapter = "04"
-file = "backend/document/read/pdf.go"
-lines = [155, 240]
-starter = "func (p *PDFs) Text(ctx context.Context, data []byte) (text string, pages int, bad *model.FoundryFileUnreadable, err error) {\n\t// Implement pdf-Text in chapter 04.\n\tpanic(\"implement pdf-Text in chapter 04\")\n}\n"
-
-[[edits]]
-name = "store-claimLease"
-chapter = "05"
-file = "backend/store/store.go"
-lines = [617, 655]
-starter = "func claimLease[T any](ctx context.Context, root *sql.DB, what, table, workerID string, lease time.Duration,\n\tpick func(*sql.Tx) (T, string, error), claimed func(tx *sql.Tx, row T, now, leaseUntil time.Time) error) (_ T, err error) {\n\t// Implement store-claimLease in chapter 05.\n\tpanic(\"implement store-claimLease in chapter 05\")\n}\n"
-
-[[edits]]
-name = "syncer-readMode"
-chapter = "05"
-file = "backend/syncer/syncer.go"
-lines = [501, 526]
-starter = "func (s *Syncer) readMode(sync *model.ConnectorSync, c *model.Connector, plan *foundryplan.Plan, tables []connector.Table,\n\tprevious map[string]*model.ConnectorTable, followed map[string]bool, pushed bool) model.ConnectorSyncMode {\n\t// Implement syncer-readMode in chapter 05.\n\tpanic(\"implement syncer-readMode in chapter 05\")\n}\n"
-
-[[edits]]
-name = "ontology-Parse"
-chapter = "05"
-file = "backend/ontology/ontology.go"
-lines = [93, 104]
-starter = "func Parse(raw []byte) (Definition, error) {\n\t// Implement ontology-Parse in chapter 05.\n\tpanic(\"implement ontology-Parse in chapter 05\")\n}\n"
-
-[[edits]]
-name = "ontology-Validate"
-chapter = "05"
-file = "backend/ontology/ontology.go"
-lines = [108, 202]
-starter = "func Validate(d Definition, tables []Table) error {\n\t// Implement ontology-Validate in chapter 05.\n\tpanic(\"implement ontology-Validate in chapter 05\")\n}\n"
-
-[[edits]]
-name = "model-FoundryNormName"
-chapter = "05"
-file = "backend/store/model/foundry_review_decisions.go"
-lines = [539, 570]
-starter = "func FoundryNormName(name string) string {\n\t// Implement model-FoundryNormName in chapter 05.\n\tpanic(\"implement model-FoundryNormName in chapter 05\")\n}\n"
-
-[[edits]]
-name = "store-SetCurrentOntologyVersion"
-chapter = "05"
-file = "backend/store/ontology_versions.go"
-lines = [232, 248]
-starter = "func (s *mysqlDB) SetCurrentOntologyVersion(ctx context.Context, ontologyID, versionID string, expected *string) error {\n\t// Implement store-SetCurrentOntologyVersion in chapter 05.\n\tpanic(\"implement store-SetCurrentOntologyVersion in chapter 05\")\n}\n"
-
-[[edits]]
-name = "ontologyagent-TableSourceID"
-chapter = "06"
-file = "backend/ontologyagent/ask.go"
-lines = [154, 157]
-starter = "func TableSourceID(connectorID, table string) string {\n\t// Implement ontologyagent-TableSourceID in chapter 06.\n\tpanic(\"implement ontologyagent-TableSourceID in chapter 06\")\n}\n"
-
-[[edits]]
-name = "ontologyagent-ParseDocumentRoutes"
-chapter = "06"
-file = "backend/ontologyagent/routes.go"
-lines = [28, 62]
-starter = "func ParseDocumentRoutes(mappingsTOML string) (DocumentRoutes, error) {\n\t// Implement ontologyagent-ParseDocumentRoutes in chapter 06.\n\tpanic(\"implement ontologyagent-ParseDocumentRoutes in chapter 06\")\n}\n"
-
-[[edits]]
-name = "ontologyagent-NewModelKey"
-chapter = "06"
-file = "backend/ontologyagent/key.go"
-lines = [25, 30]
-starter = "func NewModelKey(key string) ModelKey {\n\t// Implement ontologyagent-NewModelKey in chapter 06.\n\tpanic(\"implement ontologyagent-NewModelKey in chapter 06\")\n}\n"
-
-[[edits]]
-name = "ontologyagent-LoadRefusal"
-chapter = "06"
-file = "backend/ontologyagent/generator.go"
-lines = [168, 188]
-starter = "func LoadRefusal(v *model.OntologyVersion) (string, error) {\n\t// Implement ontologyagent-LoadRefusal in chapter 06.\n\tpanic(\"implement ontologyagent-LoadRefusal in chapter 06\")\n}\n"
-
-[[edits]]
-name = "ontologyagent-Generator-Run"
-chapter = "06"
-file = "backend/ontologyagent/generator.go"
-lines = [229, 396]
-starter = "func (g *Generator) Run(ctx context.Context, gen *model.OntologyGeneration) (ontologygen.Result, error) {\n\t// Implement ontologyagent-Generator-Run in chapter 06.\n\tpanic(\"implement ontologyagent-Generator-Run in chapter 06\")\n}\n"
-
-[[edits]]
-name = "helixgateway-Query"
-chapter = "07"
-file = "backend/pkg/helixgateway/helixgateway.go"
-lines = [70, 109]
-starter = "func (c *Client) Query(ctx context.Context, endpoint, tenantID string, body []byte, extra http.Header) (Response, error) {\n\t// Implement helixgateway-Query in chapter 07.\n\tpanic(\"implement helixgateway-Query in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphproxy-Serve"
-chapter = "07"
-file = "backend/graphproxy/graphproxy.go"
-lines = [168, 185]
-starter = "func Serve(ctx context.Context, binding Binding, gateway Querier, recheck func(context.Context) error, admissionWait time.Duration) (*Proxy, error) {\n\t// Implement graphproxy-Serve in chapter 07.\n\tpanic(\"implement graphproxy-Serve in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphproxy-ServeHTTP"
-chapter = "07"
-file = "backend/graphproxy/graphproxy.go"
-lines = [197, 221]
-starter = "func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\t// Implement graphproxy-ServeHTTP in chapter 07.\n\tpanic(\"implement graphproxy-ServeHTTP in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphproxy-readQuery"
-chapter = "07"
-file = "backend/graphproxy/graphproxy.go"
-lines = [247, 274]
-starter = "func readQuery(r *http.Request, allowed []string, refuse func(int, string)) ([]byte, http.Header, bool) {\n\t// Implement graphproxy-readQuery in chapter 07.\n\tpanic(\"implement graphproxy-readQuery in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphproxy-ReadProxy-ServeHTTP"
-chapter = "07"
-file = "backend/graphproxy/readonly.go"
-lines = [118, 159]
-starter = "func (p *ReadProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {\n\t// Implement graphproxy-ReadProxy-ServeHTTP in chapter 07.\n\tpanic(\"implement graphproxy-ReadProxy-ServeHTTP in chapter 07\")\n}\n"
-
-[[edits]]
-name = "ontologyagent-AskingQuery"
-chapter = "07"
-file = "backend/ontologyagent/asking.go"
-lines = [51, 62]
-starter = "func AskingQuery(load, ty, name string) ([]byte, error) {\n\t// Implement ontologyagent-AskingQuery in chapter 07.\n\tpanic(\"implement ontologyagent-AskingQuery in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphworker-fitsChangeFile"
-chapter = "07"
-file = "backend/workers/foundry-graph-worker/changes.go"
-lines = [47, 75]
-starter = "func fitsChangeFile(c tableChange, batches []*model.ConnectorChangeBatch, mapped *ontologyagent.MappedTable, changed map[string]bool) bool {\n\t// Implement graphworker-fitsChangeFile in chapter 07.\n\tpanic(\"implement graphworker-fitsChangeFile in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphworker-renewLease"
-chapter = "07"
-file = "backend/workers/foundry-graph-worker/task.go"
-lines = [357, 402]
-starter = "func (t *Task) renewLease(ctx context.Context, cancel context.CancelFunc, jobID string) (stop func()) {\n\t// Implement graphworker-renewLease in chapter 07.\n\tpanic(\"implement graphworker-renewLease in chapter 07\")\n}\n"
-
-[[edits]]
-name = "graphworker-decisions"
-chapter = "08"
-file = "backend/workers/foundry-graph-worker/decisions.go"
-lines = [54, 178]
-starter = "func (r *runner) decisions(ctx context.Context, job *model.FoundryGraphJob, ontologyTOML string, docs []ontologyagent.ExtractDocument,\n\ta *attempt) ([]ontologyagent.ExtractDecision, error) {\n\t// Implement graphworker-decisions in chapter 08.\n\tpanic(\"implement graphworker-decisions in chapter 08\")\n}\n"
-
-[[edits]]
-name = "heal-Finding-Next"
-chapter = "08"
-file = "backend/store/model/foundry_heal.go"
-lines = [96, 121]
-starter = "func (stored *FoundryHealFinding) Next(seen FoundryHealSeen, loadID, versionID string) *FoundryHealFinding {\n\t// Implement heal-Finding-Next in chapter 08.\n\tpanic(\"implement heal-Finding-Next in chapter 08\")\n}\n"
-
-[[edits]]
-name = "heal-audit"
-chapter = "08"
-file = "backend/workers/foundry-heal-worker/run.go"
-lines = [192, 278]
-starter = "func (r *runner) audit(ctx context.Context, due model.FoundryHealDue, runID string, started time.Time) (audited, error) {\n\t// Implement heal-audit in chapter 08.\n\tpanic(\"implement heal-audit in chapter 08\")\n}\n"
-
-[[edits]]
-name = "automation-topological"
-chapter = "08"
-file = "backend/automation/spec.go"
-lines = [440, 474]
-starter = "func (s Spec) topological(trigger string) ([]string, error) {\n\t// Implement automation-topological in chapter 08.\n\tpanic(\"implement automation-topological in chapter 08\")\n}\n"
-
-[[edits]]
-name = "access-Grants-Covers"
-chapter = "08"
-file = "backend/access/grants.go"
-lines = [207, 211]
-starter = "func (g Grants) Covers(in Inputs) bool {\n\t// Implement access-Grants-Covers in chapter 08.\n\tpanic(\"implement access-Grants-Covers in chapter 08\")\n}\n"
-
-[[edits]]
-name = "access-Grants-Part"
-chapter = "08"
-file = "backend/access/grants.go"
-lines = [274, 315]
-starter = "func (g Grants) Part(h Holdings) Part {\n\t// Implement access-Grants-Part in chapter 08.\n\tpanic(\"implement access-Grants-Part in chapter 08\")\n}\n"
-
-[[edits]]
-name = "access-Part-Holds"
-chapter = "08"
-file = "backend/access/grants.go"
-lines = [321, 329]
-starter = "func (p Part) Holds(before Part) bool {\n\t// Implement access-Part-Holds in chapter 08.\n\tpanic(\"implement access-Part-Holds in chapter 08\")\n}\n"
-
-[[edits]]
-name = "foundryread-Read"
-chapter = "09"
-file = "backend/services/foundry-read/read.go"
-lines = [80, 147]
-starter = "func (r *reader) Read(ctx context.Context, req *foundryreadv1.ReadRequest) (*foundryreadv1.ReadResponse, error) {\n\t// Implement foundryread-Read in chapter 09.\n\tpanic(\"implement foundryread-Read in chapter 09\")\n}\n"
-
-[[edits]]
-name = "foundryread-acquire"
-chapter = "09"
-file = "backend/services/foundry-read/read.go"
-lines = [181, 198]
-starter = "func (l *workspaceLimit) acquire(workspaceID string) (release func(), ok bool) {\n\t// Implement foundryread-acquire in chapter 09.\n\tpanic(\"implement foundryread-acquire in chapter 09\")\n}\n"
-
-[[edits]]
-name = "api-ListFoundryReviews"
-chapter = "09"
-file = "backend/api/reviews.go"
-lines = [49, 200]
-starter = "func (s *Service) ListFoundryReviews(ctx context.Context, req *foundryv1.ListFoundryReviewsRequest) (*foundryv1.ListFoundryReviewsResponse, error) {\n\t// Implement api-ListFoundryReviews in chapter 09.\n\tpanic(\"implement api-ListFoundryReviews in chapter 09\")\n}\n"
-
-[[edits]]
-name = "api-foundryFactQuote"
-chapter = "09"
-file = "backend/api/review_labels.go"
-lines = [243, 319]
-starter = "func (s *Service) foundryFactQuote(ctx context.Context, o *foundrymodel.FoundryOntology, load, doc, factKey string, span foundrymodel.FoundryClaimSpan) (string, *float64, error) {\n\t// Implement api-foundryFactQuote in chapter 09.\n\tpanic(\"implement api-foundryFactQuote in chapter 09\")\n}\n"
-
-[[edits]]
-name = "askworker-run"
-chapter = "10"
-file = "backend/workers/foundry-ask-worker/run.go"
-lines = [135, 220]
-starter = "func (r *runner) run(ctx context.Context, q *model.FoundryQuestion, lost func()) (*attempt, error) {\n\t// Implement askworker-run in chapter 10.\n\tpanic(\"implement askworker-run in chapter 10\")\n}\n"
-
-[[edits]]
-name = "askworker-within"
-chapter = "10"
-file = "backend/workers/foundry-ask-worker/run.go"
-lines = [242, 247]
-starter = "func (h heldLoad) within(before heldLoad) bool {\n\t// Implement askworker-within in chapter 10.\n\tpanic(\"implement askworker-within in chapter 10\")\n}\n"
-
-[[edits]]
-name = "integration-serveHTTP"
-chapter = "10"
-file = "backend/integration/http.go"
-lines = [115, 174]
-starter = "func serveHTTP(w http.ResponseWriter, r *http.Request, tool string, resolve ResolveHTTP, bodyTimeout time.Duration) {\n\t// Implement integration-serveHTTP in chapter 10.\n\tpanic(\"implement integration-serveHTTP in chapter 10\")\n}\n"
-
-[[edits]]
-name = "integration-httpClientToken"
-chapter = "10"
-file = "backend/integration/http.go"
-lines = [197, 200]
-starter = "func httpClientToken(caller, key string) string {\n\t// Implement integration-httpClientToken in chapter 10.\n\tpanic(\"implement integration-httpClientToken in chapter 10\")\n}\n"
-
-[[edits]]
-name = "local-integrationHosts"
-chapter = "10"
-file = "backend/local/integration.go"
-lines = [148, 154]
-starter = "func integrationHosts(siteOrigin string) map[string]bool {\n\t// Implement local-integrationHosts in chapter 10.\n\tpanic(\"implement local-integrationHosts in chapter 10\")\n}\n"
-
-[[edits]]
-name = "dashboard-PublicQuery"
-chapter = "10"
-file = "backend/dashboard/snapshot.go"
-lines = [139, 148]
-starter = "func PublicQuery(echo json.RawMessage) (json.RawMessage, error) {\n\t// Implement dashboard-PublicQuery in chapter 10.\n\tpanic(\"implement dashboard-PublicQuery in chapter 10\")\n}\n"
-
-[[edits]]
-name = "dashboard-Public"
-chapter = "10"
-file = "backend/dashboard/snapshot.go"
-lines = [155, 186]
-starter = "func Public(answer json.RawMessage) (json.RawMessage, error) {\n\t// Implement dashboard-Public in chapter 10.\n\tpanic(\"implement dashboard-Public in chapter 10\")\n}\n"
-
-[[edits]]
-name = "assess-attempt"
-chapter = "11"
-file = "backend/workers/foundry-ask-worker/assess.go"
-lines = [130, 208]
-starter = "func (a *assessor) attempt(ctx context.Context, claimed *model.FoundryWorkflowAssessment) model.FoundryWorkflowAssessmentOutcome {\n\t// Implement assess-attempt in chapter 11.\n\tpanic(\"implement assess-attempt in chapter 11\")\n}\n"
-
-[[edits]]
-name = "api-insightTotals"
-chapter = "11"
-file = "backend/api/workflow_insights.go"
-lines = [191, 254]
-starter = "func insightTotals(runs []*foundrymodel.FoundryWorkflowInsightRun) *foundryv1.FoundryWorkflowInsightTotals {\n\t// Implement api-insightTotals in chapter 11.\n\tpanic(\"implement api-insightTotals in chapter 11\")\n}\n"
-
-[[edits]]
-name = "probe-probe"
-chapter = "11"
-file = "backend/workers/foundry-ask-worker/probe.go"
-lines = [126, 205]
-starter = "func (p *prober) probe(ctx context.Context, c *model.FoundryAIConfig) (model.FoundryAIProbeOutcome, error) {\n\t// Implement probe-probe in chapter 11.\n\tpanic(\"implement probe-probe in chapter 11\")\n}\n"
-
-[[edits]]
-name = "revise-run"
-chapter = "11"
-file = "backend/workers/foundry-ontology-worker/revise.go"
-lines = [51, 180]
-starter = "func (r *reviser) run(ctx context.Context, gen *model.OntologyGeneration) (revisionResult, error) {\n\t// Implement revise-run in chapter 11.\n\tpanic(\"implement revise-run in chapter 11\")\n}\n"
-
-[[edits]]
-name = "foundry-main"
-chapter = "11"
-file = "backend/cmd/foundry/main.go"
-lines = [27, 54]
-starter = "func main() {\n\t// Implement foundry-main in chapter 11.\n\tpanic(\"implement foundry-main in chapter 11\")\n}\n"
-
-[[edits]]
-name = "foundry-run"
-chapter = "11"
-file = "backend/cmd/foundry/run.go"
-lines = [102, 162]
-starter = "func run(parent context.Context, cfg *Config) error {\n\t// Implement foundry-run in chapter 11.\n\tpanic(\"implement foundry-run in chapter 11\")\n}\n"
-
-[[edits]]
-name = "foundry-openDB"
-chapter = "11"
-file = "backend/cmd/foundry/run.go"
-lines = [182, 215]
-starter = "func openDB(ctx context.Context, dsn string) (*sql.DB, error) {\n\t// Implement foundry-openDB in chapter 11.\n\tpanic(\"implement foundry-openDB in chapter 11\")\n}\n"
-
-[[edits]]
-name = "foundry-serve"
-chapter = "11"
-file = "backend/cmd/foundry/run.go"
-lines = [390, 430]
-starter = "func serve(ctx context.Context, logger *slog.Logger, probes *probes, healthLn net.Listener, parts []component) error {\n\t// Implement foundry-serve in chapter 11.\n\tpanic(\"implement foundry-serve in chapter 11\")\n}\n"
+complete = true

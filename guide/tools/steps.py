@@ -1,413 +1,239 @@
 #!/usr/bin/env python3
-"""Prepare, replay, audit, and compare the incremental Helix Foundry guide."""
+"""Prepare and compare successive source trees for the Helix Foundry guide."""
 
 import argparse
-from collections import defaultdict
 from difflib import unified_diff
-from fnmatch import fnmatchcase
-import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 try:
     import tomllib
-except ModuleNotFoundError:  # Python < 3.11: re-exec with python3.11+ if available
-    for candidate in ("python3.13", "python3.12", "python3.11"):
-        exe = shutil.which(candidate)
-        if exe and Path(exe).resolve() != Path(sys.executable).resolve():
-            os.execv(exe, [exe, *sys.argv])
-    try:
-        import tomli as tomllib  # type: ignore[no-redef]
-    except ModuleNotFoundError:
-        sys.exit("steps.py requires Python 3.11+ (tomllib) or `pip install tomli`.")
-
+except ModuleNotFoundError:
+    import os
+    for python in ("python3.13", "python3.12", "python3.11"):
+        if shutil.which(python):
+            os.execvp(python, [python, *sys.argv])
+    sys.exit("steps.py needs Python 3.11 or later")
 
 GUIDE = Path(__file__).resolve().parents[1]
 ROOT = GUIDE.parent
-PLAN = tomllib.loads((GUIDE / "steps.toml").read_text(encoding="utf-8"))
-REVISION = PLAN["revision"]
-STAGES = PLAN["steps"]
-BLOCK = re.compile(
-    r"^<!-- (write|implement|insert-before): ([^\n]+) -->\n\n```[^\n]*\n(.*?)^```$",
-    re.M | re.S,
-)
+PLAN = tomllib.loads((GUIDE / "steps.toml").read_text())
+STEPS = PLAN["steps"]
+BLOCK = re.compile(r"^<!-- (implement|stage): ([^ ]+) -->\n\n```go\n(.*?)^```$", re.M | re.S)
 
 
-def git(*args):
-    return subprocess.check_output(["git", "-C", str(ROOT), *args])
-
-
-def reference_paths():
-    names = git("ls-tree", "-r", "-z", "--name-only", REVISION, "--", *PLAN["source_roots"])
-    return sorted(name.decode() for name in names.split(b"\0") if name)
-
-
-def chapters():
-    return {path.name[:2]: path for path in GUIDE.glob("[0-9][0-9]-*.md")}
-
-
-def collect_chapters(paths):
-    source = {}
-    edits = defaultdict(list)
-    introduced = {}
-    for edit in PLAN.get("edits", []):
-        edits[edit["chapter"]].append(edit)
-        if edit["name"] in introduced:
-            raise ValueError(f"duplicate implementation unit {edit['name']}")
-        introduced[edit["name"]] = edit["chapter"]
-    for stage, step in STAGES.items():
-        for name in step.get("requires", []):
-            chapter = introduced.get(name)
-            if chapter is None:
-                raise ValueError(f"chapter {stage}: unknown prerequisite {name}")
-            if chapter > stage:
-                raise ValueError(f"chapter {stage}: requires {name} from later chapter {chapter}")
-
-    for shim in PLAN.get("shims", []):
-        if shim["until"] not in STAGES:
-            raise ValueError(f"shim {shim['file']}: unknown until chapter {shim['until']}")
-
-    pages = chapters()
-    available = set()
-    for stage, step in STAGES.items():
-        added = set()
-        for pattern in step.get("source", []):
-            if pattern.startswith("!"):
-                added = {path for path in added if not fnmatchcase(path, pattern[1:])}
-                continue
-            matched = {path for path in paths if fnmatchcase(path, pattern)}
-            if not matched:
-                raise ValueError(f"chapter {stage}: no pinned paths match {pattern}")
-            added.update(matched)
-        available.update(added)
-
-        whole = {}
-        implementations = {}
-        implementation_order = []
-        inserts = []
-        for kind, name, body in BLOCK.findall(pages[stage].read_text(encoding="utf-8")):
-            if kind == "insert-before":
-                if " :: " not in name:
-                    raise ValueError(f"chapter {stage}: invalid insert-before target {name!r}")
-                target_file, anchor = name.split(" :: ", 1)
-                inserts.append((target_file.strip(), anchor.strip(), body.encode()))
-                continue
-            target = whole if kind == "write" else implementations
-            if name in target:
-                raise ValueError(f"chapter {stage}: duplicate {name}")
-            target[name] = body.encode()
-            if kind == "implement":
-                implementation_order.append(name)
-
-        expected = {
-            part
-            for edit in edits[stage]
-            for part in edit.get("parts", [edit["name"]])
-        }
-        if expected != implementations.keys():
-            raise ValueError(
-                f"chapter {stage}: implement markers differ: {sorted(expected ^ implementations.keys())}"
-            )
-        for edit in edits[stage]:
-            if "parts" in edit:
-                positions = [implementation_order.index(part) for part in edit["parts"]]
-                if positions != sorted(positions):
-                    raise ValueError(f"chapter {stage}: {edit['name']} pieces are out of order")
-                implementations[edit["name"]] = b"".join(
-                    implementations.pop(part) for part in edit["parts"]
-                )
-        if added.intersection(whole):
-            raise ValueError(f"chapter {stage}: a file is both source and write")
-        for edit in edits[stage]:
-            if edit["file"] not in available:
-                raise ValueError(f"chapter {stage}: {edit['file']} has not been introduced")
-        source[stage] = (added, whole, implementations, inserts)
-    return source
-
-
-def snapshot(chapters_data, through):
+def pinned_files():
+    """Read the fixed tree from Git objects, independent of the working copy."""
+    result = subprocess.check_output(
+        ["git", "-C", ROOT, "ls-tree", "-rz", PLAN["revision"], "--", *PLAN["source_roots"]]
+    )
+    entries = []
+    for row in result.split(b"\0"):
+        if row:
+            meta, name = row.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            if kind != b"blob" or mode not in (b"100644", b"100755"):
+                raise ValueError(f"unsupported entry {name!r}")
+            entries.append((name.decode(), mode == b"100755", oid))
+    output = subprocess.check_output(
+        ["git", "-C", ROOT, "cat-file", "--batch"],
+        input=b"".join(oid + b"\n" for _, _, oid in entries),
+    )
+    cursor = 0
     files = {}
-    for stage, (added, whole, _, inserts) in chapters_data.items():
-        for name in added:
-            files[name] = None
-        files.update(whole)
-        for name, anchor, body in inserts:
-            current = files.get(name)
-            if current is None:
-                raise ValueError(f"chapter {stage}: insert-before target {name} is not a written file")
-            marker = anchor.encode()
-            pos = current.find(marker)
-            if pos < 0:
-                raise ValueError(f"chapter {stage}: anchor {anchor!r} not found in {name}")
-            files[name] = current[:pos] + body + current[pos:]
-        if stage == through:
-            return files
-    raise ValueError(f"unknown chapter {through}")
-
-
-def archive(names, destination):
-    if not names:
-        return
-    wanted = set(names)
-    roots = [
-        root
-        for root in PLAN["source_roots"]
-        if any(name == root or name.startswith(root + "/") for name in wanted)
-    ]
-    command = ["git", "-C", str(ROOT), "archive", REVISION, "--", *roots]
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
-        with proc.stdout, tarfile.open(fileobj=proc.stdout, mode="r|") as members:
-            for member in members:
-                if member.name not in wanted:
-                    continue
-                path = destination / member.name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if member.issym():
-                    path.symlink_to(member.linkname)
-                elif member.isfile():
-                    path.write_bytes(members.extractfile(member).read())
-                    path.chmod(member.mode)
-                else:
-                    raise ValueError(f"unexpected archive entry for {member.name}")
-                wanted.remove(member.name)
-        if proc.wait() or wanted:
-            raise ValueError(f"could not archive pinned paths: {sorted(wanted)[:5]}")
-
-
-def implement(chapters_data, stage, destination, source_files, *, draft=False):
-    by_file = defaultdict(list)
-    for edit in PLAN.get("edits", []):
-        if edit["file"] in source_files:
-            by_file[edit["file"]].append(("edit", edit))
-    for shim in PLAN.get("shims", []):
-        if shim["file"] in source_files and stage < shim["until"]:
-            by_file[shim["file"]].append(("shim", shim))
-
-    pending_files = []
-    for name, entries in by_file.items():
-        path = destination / name
-        original = path.read_bytes().splitlines(keepends=True)
-        result = []
-        cursor = 0
-        pending = False
-        for kind, entry in sorted(entries, key=lambda item: item[1]["lines"][0]):
-            first, last = entry["lines"]
-            label = entry.get("name", f"shim:{name}:{first}-{last}")
-            if not cursor < first <= last <= len(original):
-                raise ValueError(f"{name}: overlapping or invalid source range for {label}")
-            result += original[cursor:first - 1]
-            if kind == "shim":
-                result.append(entry["body"].encode())
-                pending = True
-            else:
-                chapter = entry["chapter"]
-                solved = chapter < stage or (chapter == stage and not draft)
-                if solved:
-                    body = chapters_data[chapter][2][entry["name"]]
-                    if body != b"".join(original[first - 1:last]):
-                        raise ValueError(
-                            f"{name}: {entry['name']} differs from the pinned source at {first}-{last}"
-                        )
-                    result.append(body)
-                else:
-                    result.append(entry["starter"].encode())
-                    pending = True
-            cursor = last
-        result += original[cursor:]
-        path.write_bytes(b"".join(result))
-        if pending:
-            pending_files.append(str(path))
-    pending_files = [name for name in pending_files if name.endswith(".go")]
-    if pending_files:
-        subprocess.run(
-            ["go", "run", str(GUIDE / "tools" / "format_source.go"), "--", *pending_files],
-            check=True,
-        )
-
-
-def build(chapters_data, stage, destination, *, draft=False, only=None):
-    files = snapshot(chapters_data, stage)
-    if draft:
-        _, whole, _, inserts = chapters_data[stage]
-        prior = [number for number in STAGES if number < stage]
-        previous = snapshot(chapters_data, prior[-1]) if prior else {}
-        for name in set(whole) | {n for n, _, _ in inserts}:
-            if name in previous:
-                files[name] = previous[name]
-            else:
-                files.pop(name, None)
-    if only is not None:
-        files = {name: files[name] for name in only if name in files}
-
-    destination.mkdir(parents=True)
-    pinned = {name for name, data in files.items() if data is None}
-    archive(pinned, destination)
-    for name, data in files.items():
-        if data is not None:
-            path = destination / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-    implement(chapters_data, stage, destination, pinned, draft=draft)
+    for name, executable, oid in entries:
+        end = output.index(b"\n", cursor)
+        actual, kind, size = output[cursor:end].split()
+        if actual != oid or kind != b"blob":
+            raise ValueError(f"missing blob for {name}")
+        cursor = end + 1 + int(size)
+        files[name] = (output[end + 1:cursor], executable)
+        cursor += 1
     return files
 
 
-def chapter_changes(chapters_data, stage):
-    source, whole, _, inserts = chapters_data[stage]
-    earlier = [number for number in STAGES if number < stage]
-    previous = snapshot(chapters_data, earlier[-1]) if earlier else {}
-    expiring = {
-        shim["file"]
-        for shim in PLAN.get("shims", [])
-        if shim["until"] == stage and shim["file"] in previous
-    }
-    additions = {name for name in source if name not in previous or previous[name] is not None} | expiring
-    implementations = {edit["file"] for edit in PLAN.get("edits", []) if edit["chapter"] == stage}
-    return additions, set(whole) | {n for n, _, _ in inserts} | implementations, previous
+def checkout(ref, number):
+    files = {}
+    for stage, step in STEPS.items():
+        if stage > number:
+            break
+        if step.get("complete"):
+            files = dict(ref)
+        for name in step.get("source", []) + step.get("restore", []):
+            files[name] = ref[name]
+        for name, changes in step.get("changes", {}).items():
+            lines = ref[name][0].splitlines(keepends=True)
+            # All line numbers refer to the pinned file (1-based, inclusive).
+            # Applying backwards keeps coordinates independent.
+            upper = len(lines) + 1
+            for first, last, body in reversed(changes):
+                if not 1 <= first <= last + 1 <= upper:
+                    raise ValueError(f"invalid source range in {name}: {first}, {last}")
+                lines[first - 1:last] = [body.encode()]
+                upper = first
+            files[name] = (b"".join(lines), ref[name][1])
+        folder = GUIDE / "code" / stage
+        if folder.exists():
+            for p in folder.rglob("*"):
+                if p.is_file():
+                    name = p.relative_to(folder).as_posix()
+                    if name not in files:
+                        raise ValueError(f"stage {stage}: unknown source file {name}")
+                    files[name] = (p.read_bytes(), ref[name][1])
+    return files
 
 
-def support(chapters_data, stage, workspace):
-    additions, _, previous = chapter_changes(chapters_data, stage)
-    earlier = [number for number in STAGES if number < stage]
-    expiring = {
-        shim["file"]
-        for shim in PLAN.get("shims", [])
-        if shim["until"] == stage and shim["file"] in previous
-    }
-    with tempfile.TemporaryDirectory(prefix="foundry-guide-support-") as tmp:
-        scratch = Path(tmp) / "source"
-        build(chapters_data, stage, scratch, draft=True, only=additions)
-        prev_scratch = None
-        if expiring and earlier:
-            prev_scratch = Path(tmp) / "prev"
-            build(chapters_data, earlier[-1], prev_scratch, draft=False, only=expiring)
-        installed = 0
-        for name in sorted(additions):
-            origin = scratch / name
-            target = workspace / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists() or target.is_symlink():
-                earlier_bytes = previous.get(name)
-                if earlier_bytes is None and prev_scratch is not None and name in expiring:
-                    earlier_bytes = (prev_scratch / name).read_bytes()
-                if earlier_bytes is not None and target.is_file() and not target.is_symlink() and target.read_bytes() == earlier_bytes:
-                    shutil.copy2(origin, target)
-                    installed += 1
+def exercises(stage, files, ref):
+    page, = GUIDE.glob(f"{stage}-*.md")
+    seen = set()
+    for kind, name, text in BLOCK.findall(page.read_text()):
+        body = text.encode()
+        if (name, body) in seen or files[name][0].count(body) != 1:
+            raise ValueError(f"{page.name}: fragment missing or repeated in {name}: {text.splitlines()[0]}")
+        if kind == "implement" and ref[name][0].count(body) != 1:
+            raise ValueError(f"{page.name}: fragment differs from the pinned source: {name}")
+        seen.add((name, body))
+        yield name, body
+
+
+def chapter(ref, number):
+    previous = checkout(ref, f"{int(number) - 1:02}")
+    final = checkout(ref, number)
+    draft = dict(final)
+    for name, body in exercises(number, final, ref):
+        # Code which already worked in the preceding chapter stays in place.
+        if name in previous and body in previous[name][0]:
+            continue
+        signature, sep, _ = body.partition(b" {\n")
+        if not sep or not signature.startswith(b"func "):
+            raise ValueError(f"{name}: expected a whole Go function")
+        stub = signature + b' {\n\tpanic("TODO")\n}\n'
+        draft[name] = (draft[name][0].replace(body, stub, 1), final[name][1])
+    return previous, draft, final
+
+
+def file_matches(path, entry):
+    if not path.is_file() or path.is_symlink():
+        return False
+    data, executable = entry
+    return bool(path.stat().st_mode & 0o111) == executable and path.read_bytes() == data
+
+
+def install(path, entry):
+    data, executable = entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        tmp = Path(temp.name)
+        try:
+            temp.write(data)
+            temp.flush()
+            tmp.chmod(0o755 if executable else 0o644)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def support(directory, previous, draft, final, units):
+    updates, conflicts = [], []
+    for name, entry in draft.items():
+        old = previous.get(name)
+        p = directory / name
+        if file_matches(p, entry) or file_matches(p, final[name]):
+            continue
+        if (p.exists() or p.is_symlink()) and not (old and file_matches(p, old)):
+            # An unchanged dependency, or a solution in progress, belongs to the
+            # reader. Prepare the other paths without overwriting that work.
+            if old == entry:
                 continue
-            if origin.is_symlink():
-                target.symlink_to(origin.readlink())
-            else:
-                with origin.open("rb") as incoming, target.open("xb") as output:
-                    shutil.copyfileobj(incoming, output)
-                shutil.copymode(origin, target)
-            installed += 1
-    print(f"chapter {stage}: {installed} supporting files prepared")
+            if p.is_file() and not p.is_symlink():
+                current = p.read_bytes()
+                for target, body in units:
+                    if target == name and body not in entry[0]:
+                        signature = body.partition(b" {\n")[0]
+                        current = current.replace(body, signature + b' {\n\tpanic("TODO")\n}\n', 1)
+                if current == entry[0]:
+                    continue
+            conflicts.append(name)
+        else:
+            updates.append((p, entry))
+    if conflicts:
+        raise ValueError("local edits preserved; compare these paths with the previous and current reference builds:\n" + "\n".join(conflicts))
+    for p, entry in updates:
+        install(p, entry)
+    print(f"{len(updates)} supporting files prepared")
 
 
-def diff(chapters_data, stage):
-    _, changed, _ = chapter_changes(chapters_data, stage)
-    with tempfile.TemporaryDirectory(prefix="foundry-guide-diff-") as tmp:
-        before = Path(tmp) / "before"
-        after = Path(tmp) / "after"
-        prior_files = build(chapters_data, stage, before, draft=True, only=changed)
-        build(chapters_data, stage, after, only=changed)
-        for name in sorted(changed):
-            old = (before / name).read_text(encoding="utf-8").splitlines(keepends=True) if name in prior_files else []
-            new = (after / name).read_text(encoding="utf-8").splitlines(keepends=True)
-            for line in unified_diff(old, new, f"a/{name}" if old else "/dev/null", f"b/{name}"):
-                print(line, end="")
-
-
-def check(chapters_data, stage, workspace):
-    with tempfile.TemporaryDirectory(prefix="foundry-guide-check-") as tmp:
-        reference = Path(tmp) / "reference"
-        expected = build(chapters_data, stage, reference)
-        differed = False
-        for name in sorted(expected):
-            path = workspace / name
-            wanted = reference / name
-            if wanted.is_symlink():
-                same = path.is_symlink() and path.readlink() == wanted.readlink()
-            else:
-                same = path.is_file() and not path.is_symlink() and path.read_bytes() == wanted.read_bytes()
-            if not same:
-                print(f"different or missing {name}")
-                differed = True
-        for root in PLAN["source_roots"]:
-            base = workspace / root
-            if base.is_dir() and not base.is_symlink():
-                for path in base.rglob("*"):
-                    name = path.relative_to(workspace).as_posix()
-                    if (path.is_file() or path.is_symlink()) and name not in expected:
-                        print(f"extra {name}")
-                        differed = True
-            elif (base.exists() or base.is_symlink()) and root not in expected:
-                print(f"extra {root}")
-                differed = True
-    if not differed:
-        print(f"chapter {stage}: {len(expected)} files match")
-    return int(differed)
+def check(directory, files):
+    errors = [name for name, entry in files.items() if not file_matches(directory / name, entry)]
+    for root in PLAN["source_roots"]:
+        p = directory / root
+        if p.is_dir() and not p.is_symlink():
+            for item in p.rglob("*"):
+                if (item.is_file() or item.is_symlink()) and item.relative_to(directory).as_posix() not in files:
+                    errors.append(item.relative_to(directory).as_posix())
+        elif (p.exists() or p.is_symlink()) and root not in files:
+            errors.append(root)
+    if errors:
+        raise ValueError("different, missing or extra files:\n" + "\n".join(sorted(set(errors))))
+    print(f"{len(files)} files match")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    actions = parser.add_subparsers(dest="command", required=True)
-    for command, help_text in [
-        ("files", "list this chapter's supporting and edited files"),
-        ("support", "prepare this chapter's scaffolding in a learner workspace"),
-        ("diff", "print the code edits after support has run"),
-        ("build", "reconstruct a checkpoint in a new directory"),
-        ("check", "compare a learner workspace with the checkpoint"),
-        ("audit", "verify chapter fragments against the pinned source and report taught code"),
-    ]:
-        sub = actions.add_parser(command, help=help_text)
-        sub.add_argument("chapter", choices=STAGES)
-        if command in {"support", "build", "check"}:
-            sub.add_argument("directory", type=Path)
-
+    commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("files", "support", "diff", "build", "check", "audit"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("chapter", choices=STEPS)
+        if action in ("support", "build", "check"):
+            cmd.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
-        data = collect_chapters(reference_paths())
-        stage = args.chapter
+        ref = pinned_files()
+        previous, draft, final = chapter(ref, args.chapter)
         if args.command == "files":
-            added, edited, _ = chapter_changes(data, stage)
-            for name in sorted(added - edited):
-                print(f"support {name}")
-            for name in sorted(edited):
-                print(f"edit    {name}")
-        elif args.command == "support":
-            if not args.directory.is_dir():
-                raise ValueError(f"workspace does not exist: {args.directory}")
-            support(data, stage, args.directory)
-        elif args.command == "diff":
-            diff(data, stage)
-        elif args.command == "build":
-            files = build(data, stage, args.directory)
-            print(f"chapter {stage}: {len(files)} files in {args.directory}")
+            for name in sorted(final):
+                if draft[name] != final[name]:
+                    print("edit   ", name)
+                elif previous.get(name) != final[name]:
+                    print("support", name)
         elif args.command == "audit":
-            count = lines = 0
-            for edit in PLAN.get("edits", []):
-                if edit["chapter"] > stage:
-                    continue
-                original = git("show", f"{REVISION}:{edit['file']}").splitlines(keepends=True)
-                first, last = edit["lines"]
-                if data[edit["chapter"]][2][edit["name"]] != b"".join(original[first - 1:last]):
-                    raise ValueError(f"{edit['name']}: the chapter differs from its source")
-                count += 1
-                lines += last - first + 1
-            print(f"through chapter {stage}: {count} taught fragments, {lines} source lines verified")
+            for stage in STEPS:
+                if stage <= args.chapter:
+                    units = list(exercises(stage, checkout(ref, stage), ref))
+                    print(f"{stage}: {len(units)} verified fragments")
+            if STEPS[args.chapter].get("complete") and final != ref:
+                raise ValueError("final tree differs from the pinned commit")
+        elif args.command == "diff":
+            for name in sorted(final):
+                if draft[name] != final[name]:
+                    for line in unified_diff(draft[name][0].decode().splitlines(True),
+                                             final[name][0].decode().splitlines(True),
+                                             f"a/{name}", f"b/{name}"):
+                        print(line, end="")
         else:
-            if not args.directory.is_dir():
-                raise ValueError(f"workspace does not exist: {args.directory}")
-            return check(data, stage, args.directory)
-        return 0
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            dest = args.directory.resolve()
+            if args.command != "check" and (dest == ROOT or dest in ROOT.parents):
+                raise ValueError("choose a separate learner directory")
+            if args.command == "build":
+                if dest.exists() and any(dest.iterdir()):
+                    raise ValueError("build needs an empty or new directory")
+                dest.mkdir(parents=True, exist_ok=True)
+                for name, entry in final.items():
+                    install(dest / name, entry)
+                print(f"{len(final)} files built")
+            elif not dest.is_dir():
+                raise ValueError("learner directory does not exist")
+            elif args.command == "support":
+                support(dest, previous, draft, final, list(exercises(args.chapter, final, ref)))
+            else:
+                check(dest, final)
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

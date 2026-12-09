@@ -1,78 +1,53 @@
 # 从零实现 Helix Foundry：从入口出发的逐步指南
 
-这份指南带你在**一个空目录**里，按**总 → 分、问题驱动、逐章增量**的方式，亲手写出与 Helix Foundry 固定提交（`9ffd68f0de6a686930e7ea85485f28dc1ad9cab8`）核心后端**逐字节一致**的企业级本体与知识图谱平台。
+从一个空目录写起，回答 Acme 的一个具体问题：Brightmoor 现在购买多少席位，续约时想减到多少，合同要求提前几天通知？订阅行、电话纪要和合同来自仓库自带的同一家样例公司。每章沿一次实际调用深入，在上一章的工程和数据上继续写。学习基线是提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8`。[业务数据](../local/acme/acme.sql) · [样例合同与纪要](../backend/sample/acme)
 
-## 这份指南的工程做法：后端精写 + 雷同/前端配套 + 自动校验
+| 章                                                                       | 从哪里进入                 | 本章交给后续章节的结果               |
+| ------------------------------------------------------------------------ | -------------------------- | ------------------------------------ |
+| [01 全局地图](01-the-big-picture.md)                                     | 一个续约问题               | 认识同一条订阅、文档、版本和 load    |
+| [02 启动入口、配置与可运行骨架](02-walking-skeleton.md)                  | `foundry -config`          | 能探活、能关闭的进程                 |
+| [03 多源数据接入与 PostgreSQL 连接器](03-connectors-and-sync.md)         | 测试与保存连接             | 六张表的结构、重启后能查回的连接 ID  |
+| [04 异步同步、任务租约与首次快照发布](04-sync-and-snapshots.md)          | 对该连接提交同步           | 任务记录、快照对象与表元数据         |
+| [05 跨表一致性、快照复用与增量差分](05-incremental-sync.md)              | 对同一连接再次同步         | 无变更时复用、有变更时定位到订阅行   |
+| [06 文件源、非结构化文档与解析流水线](06-files-and-documents.md)         | 合同上传与读取             | 文档集、原件、可定位到页的通知条款   |
+| [07 Ontology 建模、Agent 协同与版本管理](07-ontology-modeling.md)        | 选取连接和文档集，发起生成 | 可供加载的 Acme 草案版本             |
+| [08 HelixDB 接入、图谱加载与增量刷新](08-helixdb-and-knowledge-graph.md) | 给指定版本创建 load        | 可跟踪的图任务，固定的加载输入       |
+| [09 图探索后端、实时规则读取与来源证据](09-graph-exploration.md)         | 指定 load 读取实体         | 按该版本解释属性、规则和证据         |
+| [10 数据治理闭环、审核回写与决定复用](10-data-governance.md)             | 审核员打开歧义项           | 可用于当前加载及后续抽取的决定       |
+| [11 业务层召回、多轮问答与外部集成](11-business-recall.md)               | 针对 load 提问             | 问题、事件和带来源的结果             |
+| [12 质量评测、全栈合拢与最终验收](12-evaluation-and-quality.md)          | 对照运行记录和预期证据     | 核验业务答案、编译完整后端并比对源码 |
 
-`helix-foundry` 的后端是单一 `go.mod` 下的紧耦合多包工程（`store` 90+ 文件、`api` 70+ 文件、`connector` 80+ 文件），且还包含完整的 Next.js 前端站点与 15 种连接器。为了既让初学者吃透**每一行核心代码为什么这样写**，又在终点得到**与原项目完全一致、可直接编译运行的完整代码树**，本指南融合了两种经过验证的做法：
+## 从空目录跟写
 
-1. **按 Go 依赖图逐章按需引入 + 演进式可运行 `cmd/foundry`（`steps.toml` + `steps.py`）**：
-   - 第 2 章从**仅 11 个文件**的双端口可运行骨架起步（`pkg/log`、`server/endpoint`、`server/tasks` + 含 `:8083` 探针/`:8081` 业务端口与 4 个 `// +guide:*` 接线锚点的 `cmd/foundry/main.go`），绝不在一开头就把 700 多个文件倾倒给初学者！
-   - 第 3～10 章每学完一个子系统，`steps.py support <章> "$LEARN"` 按真实 Go 包依赖（DAG）增量引入该章所需包，且你通过 `<!-- insert-before: ... -->` 把本章刚写完的子系统**直接接进自己的 `cmd/foundry/main.go`**，每章末尾都能**100% 脱离原项目**在 `$LEARN` 里直接 `go run ./cmd/foundry` + `curl`/本地 Docker 实跑验证本章解决的真实工程问题！
-   - 全指南聚焦后端（`backend/`），精选 **60 个核心生产函数（横跨 34 个核心 Go 文件、2,447 行原项目真实源码）**；第 11 章所有子系统齐备后，把第 2～10 章演进的 `cmd/foundry/main.go` 正式升级为原项目的完整生产总装入口 `cmd/foundry`。
-2. **极简学习面 + 雷同实现、无关单测与前端全部延后至第 12 章补全**：
-   - 第 3 章只引入 **3 类代表性连接器**（PostgreSQL、S3、Events，共 15 个文件），其余 12 个高度雷同的 SaaS/MySQL 连接器、300+ 非本章单测与 `testdata/`、83 个历史 SQL 迁移（延后至第 11 章）、未嵌入的 Proto/Contract Schema 文件以及非核心外围 CRUD 全部从核心教学章节剥离（由 `steps.toml` 的 `!pattern` 排除与轻量 `[[shims]]` 过渡保证每章编译绿灯）。
-   - 认证登录、计费订阅、邮件提醒、营销着陆页等非核心外围逻辑不手写。
-   - 第 12 章运行 `steps.py support 12 "$LEARN"` 一键补齐全部 12 个雷同连接器（自动恢复完整 15 连接器 `NewCatalog`）、全套测试、契约、前端（`src/`、`public/`、`Dockerfile` 等）与本地代理 `agent-host/`，合拢成与原项目固定提交 **1,444 文件逐字节一致**的完整全栈工程。
-
-## 准备环境与工作流
-
-学习机器需要 **Go 1.26.3**（与 `backend/go.mod` 保持一致）、**Python 3.11+**（`steps.py` 自动查找 `python3.13/3.12/3.11`）、**Git** 和 **Docker**。
-
-在本仓库根目录初始化变量：
+需要 Go（最低版本见 [go.mod](../backend/go.mod)）、Git、Python 3.11+、curl、jq。基础设施示例使用 Docker Compose；最后验收站点时使用 Node 24 和项目指定的 pnpm。先在本仓库根目录运行以下命令。学习源码放在 `LEARN`，二进制、实验配置、密钥和各章生成的 ID 放在另一个目录 `LAB`。
 
 ```bash
 export UPSTREAM="$(pwd -P)"
-export LEARN="$(mktemp -d "$HOME/my-foundry.XXXXXX")"
-export CHECKPOINTS="$(mktemp -d "$HOME/foundry-checkpoints.XXXXXX")"
+export LEARN="$(mktemp -d "$HOME/foundry-learn.XXXXXX")"
+export LAB="$(mktemp -d "$HOME/foundry-lab.XXXXXX")"
+cp "$UPSTREAM"/guide/lab/{compose.yaml,foundry.env,upload.py,contract_test.go,snapshot_test.go} "$LAB/"
+step() { python3 "$UPSTREAM/guide/tools/steps.py" "$@"; }
+. "$LAB/foundry.env"
 ```
 
-**每章的标准跟写步骤（以第 3 章为例）：**
+使用两个终端。第一个运行前台服务，第二个发请求。在第二个终端将上面三个变量设为同一组实际路径，再定义 `step`、载入 `"$LAB/foundry.env"`。每次切换章节先用 Ctrl+C 停掉上一个前台进程，完成新章的代码后运行 `build_foundry` 和 `run_foundry`。数据库和对象存储保持运行，密钥只需初始化一次。`db`、`build_foundry`、`run_foundry` 的实现见 [foundry.env](lab/foundry.env)：分别调用 Docker Compose、`go build ./cmd/foundry` 和自己的二进制。
+
+## 每章怎么写，怎么核对
+
+以下以第 3 章为例（先完成第 2 章）。所有相对 Go 路径都以学习工程的 `backend/` 为起点。
 
 ```bash
-# 1. 准备本章新增的配套文件（已手写过的文件绝不会被覆盖）
-python3 "$UPSTREAM/guide/tools/steps.py" support 03 "$LEARN"
-
-# 2. 查看本章要手写哪些文件
-python3 "$UPSTREAM/guide/tools/steps.py" files 03
-
-# 3. 对照正文与“逐行看”，在 "$LEARN" 里手写完本章函数，再运行本章验收命令
-#    如需查看精确改动 diff（含 import 恢复）：
-python3 "$UPSTREAM/guide/tools/steps.py" diff 03 > "$CHECKPOINTS/03.patch"
-
-# 4. 逐字节比对本章完成态（也可 build 一份标准对照目录）
-python3 "$UPSTREAM/guide/tools/steps.py" check 03 "$LEARN"
+step support 03 "$LEARN"
+step files 03
+step diff 03 > "$LAB/03.patch"
 ```
 
-> **提示**：执行 `python3 "$UPSTREAM/guide/tools/steps.py" audit 12` 可一键校验全指南 60 个 `<!-- implement: ... -->` 片段与固定提交 `9ffd68f0` 逐字节一致。
+`support` 安装本章依赖与正式装配位置，并把需要填写的函数留在生产路径上。用 `files` 找 `edit` 行，再打开正文标出的函数；可折叠代码把本章需要填写的函数标为“动手实现”，把已经工作、这次需要深入理解的函数标为“跟读已有函数”。`diff` 精确列出准备后到完成态的改动。已有实现如果本章继续调用，保留原文。少数开头的 API 和配置只实现当前已经接通的能力，正文用“本章实现”标出，随后逐步扩展。生成协议、数据库迁移、重复驱动和前端样式随使用者配套。
 
-## 问题链：整份指南就是这张表
+先在学习工程运行章节的行为验收，再执行 `step check 03 "$LEARN"`。如需比较，`step build 03 "$LAB/reference-03"` 会在一个空目录还原标准答案。源码校验是严格的字节比较，自己的中文注释也会表现为差异；遇到已有编辑冲突，`support` 列出文件并保留现场。已有旧版第 3 章学习仓库的读者可单独生成新版参考目录，按函数迁移已有实现。[旧章对应关系](appendix-b-coverage.md)
 
-每一章都由上一章留下的“症状”自然引出：
+## 实验使用哪些服务
 
-| 章 | 症状 / 问题 | 本章手写的核心后端单元（共 60 个） | 累计文件数（本章新增） | 验收方式 |
-| --- | --- | --- | --- | --- |
-| [1](01-the-big-picture.md) | 我想把分散的库和文档变成可追溯、可推理的知识图谱 | 全局地图、四层架构、核心术语、本地环境 | 0 | 环境与依赖就绪 |
-| [2](02-walking-skeleton.md) | 目录是空的，怎么先用最少文件跑通双端口骨架、节拍器与停机？ | `tasks.Tick`（1）+ 演进式双端口 `cmd/foundry/main.go` | **11**（+11） | 启动 `cmd/foundry` + `curl /healthz /readyz /metrics /v1/status` + `SIGINT` 优雅停机 |
-| [3](03-connectors-and-sync.md) | 怎么安全接多源数据并做全量快照与增量差分？ | `secretbox`（3）、`guard`（2）、`postgres` 快照/行读（2）、`snapshot` Digest/Compare（2）（共 9）+ 接线 `:8081` | **90**（+79） | 启动 `cmd/foundry` + Docker PG16：`curl` 实测 SSRF/NAT64、AAD 篡改、跨表一致性、顺序无关 Digest 与 Delta 差分 |
-| [4](04-files-and-documents.md) | 除了数据库还有 CSV/Parquet/PDF/MDX，怎么防 OOM 与错位？ | `budgetReader.Read`、`filesource.join`、`BlankMDX`/`mdxBlanker.run`、`PDFs.Text`（共 5）+ 接线 `:8081` | **105**（+15） | 启动 `cmd/foundry`：`curl` 实测类型格提升、Gzip 炸弹硬熔断、`BlankMDX` 等长替换、真实 WASM PDFium 提取与扫描件识别 |
-| [5](05-ontology-modeling.md) | 怎么持久化任务队列、决策增量同步，并定义本体、规则与版本？ | `store.claimLease`、`syncer.readMode`、`ontology.Parse`/`Validate`、`FoundryNormName`、`SetCurrentOntologyVersion`（共 6）+ 升级 `onTick` | **158**（+53） | 启动双 `cmd/foundry` + Docker MySQL 8：实测 `SKIP LOCKED` 认领、`active_key` 防重、本体校验/三端归一化与 `<=>` CAS |
-| [6](06-ontology-agent-pipeline.md) | 手写大本体太慢，如何安全编排 Ontology Agent 多轮建模与路由？ | `TableSourceID`、`ParseDocumentRoutes`、`NewModelKey`、`LoadRefusal`、`Generator.Run`（共 5）+ 环回 gRPC 桩 | **210**（+52） | 启动 `cmd/foundry`：`curl` 实测确定性源 ID、文档路由拦截、规则准入门禁、密钥零泄露与两轮 gRPC 起草 |
-| [7](07-helixdb-and-knowledge-graph.md) | 怎么安全写入 HelixDB、增量 Diff Reload 并防双写脑裂？ | `helixgateway.Query`、`graphproxy`（4）、`AskingQuery`、`fitsChangeFile`、`renewLease`（共 8）+ 真实读写代理 | **241**（+31） | 启动 `cmd/foundry`（可选 Docker HelixDB）：实测错 Token `401`、伪造租户头 `400`、JSON 重复键走私 `403` 与 AST 转发 |
-| [8](08-data-governance.md) | 抽取有歧义、本体会落后、自动化怕死循环、成员要按源隔离 | `decisions`、`FoundryHealFinding.Next`、`heal.audit`、`automation.topological`、`Grants.Covers`/`Part`/`Holds`（共 7）+ 接线 `:8081` | **252**（+11） | 启动 `cmd/foundry`：`curl` 实测 DAG 环检测、机密合同 `Withheld` 遮蔽与撤权感知、`3→5/3→6`/新拼写自愈重浮 |
-| [9](09-graph-exploration.md) | 业务探索要实时规则推理、防超级节点、还要精确查审核与引文 | `foundry-read.Read`/`acquire`、`ListFoundryReviews`、`foundryFactQuote` + 进程内真 `foundry-read`/`api.Service`（共 4） | **269**（+17） | 启动 `cmd/foundry`：并发打满单工作区 `429 ResourceExhausted`（另一工作区 `200`）+ 跨 Load 翻页令牌 `412` |
-| [10](10-business-recall.md) | 业务系统、外部 Agent 和看板如何安全、幂等、可追溯地召回？ | `askworker.run`/`within`、`serveHTTP`/`httpClientToken`、`integrationHosts`、`dashboard.PublicQuery`/`Public`（共 7）+ 真实 HTTP Ask | **329**（+60） | 启动 `cmd/foundry`：`curl` 实测 `200`/`202`+`Location`、幂等冲突 `400`、`HEAD 405`、DNS Rebinding `403` 与看板脱敏 |
-| [11](11-evaluation-and-quality.md) | 如何量化评测质量，并把全部子系统总装进生产 `cmd/foundry`？ | `assessor.attempt`、`insightTotals`、`prober.probe`、`reviser.run` + 升级为完整生产 `main`/`run`/`openDB`/`serve`（共 8） | **518**（+189） | 编译生产 `cmd/foundry` 实测 `init-secrets` 权限与防覆盖 + 评测/逆序停机单测 |
-| [12](12-troubleshooting-and-next-steps.md) | 一键补齐 12 个雷同连接器、全套单测、契约与前端，整仓最终验收 | `support 12` 补齐剩余全部上游文件，0 手写，整仓最终验收 | **1,444**（+926） | `steps.py audit 12` + `check 12` + `go build/vet` + 本地全栈 |
-| [A](appendix-a-api.md) | 这个库或协议头是干什么的？ | 外部库、SQL 特性与协议头速查表 | — | 速查 |
-| [B](appendix-b-coverage.md) | 到底写过哪些函数、哪些直接配套？ | 四级覆盖清单、完整调用链、60 个手写单元精确源码行号 | — | 审计对照 |
+第 3 章启动独立的 MySQL 和 Acme PostgreSQL，第 4 章加入 S3 兼容存储。第 6 章用实际 PDF 验证读取器；第 7 章走产品自带的 Acme 样例草案分支。实验环境显式设 `HELIX_FOUNDRY__AI__DEFAULT__PROVIDER=none`。第 8 章在真实 API 提交加载；图写入、typed read、审核、Ask 和评测的成功与失败分支，使用各自包内的生产调用方和测试端点复验。正文另列已有可查询 load 时的实际请求。跑这些检查无需加载模型。
 
-## 每章固定结构
-
-每章都按同一节奏展开：
-
-1. **上一章留下的问题** + **由外往里改（架构定位图）** + **本章任务卡**（要解决什么 / 要实现什么 / 要调用什么 / 为什么这样做）。
-2. **`steps.py` 准备命令**（`support` + `files`）。
-3. **逐个真实生产函数（`<!-- implement: ... -->`）+ 逐行看**（解释每一处工程细节为什么非这样写不可）。
-4. **接入第 2 章骨架（`<!-- insert-before: ... -->`）**：把本章刚写完的子系统挂到你的 `cmd/foundry/main.go`（第 11 章升级为生产总装）。
-5. **独立实战验收 + 排障表**：**100% 脱离原项目**，在 `$LEARN` 里运行你自己编译的 `cmd/foundry` + `curl`/本地 Docker 验证本章解决的问题，再跑包内 `go test -v` 与可选 `steps.py check`，并自然引出下一章的新症状。
+[接口与标识速查](appendix-a-api.md) · [源码覆盖、配套范围与回放](appendix-b-coverage.md)

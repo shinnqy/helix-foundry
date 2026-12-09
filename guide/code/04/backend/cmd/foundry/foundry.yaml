@@ -1,0 +1,24 @@
+local:
+  listen:
+    rest: "127.0.0.1:8081"
+    grpc: "127.0.0.1:50061"
+    health: "127.0.0.1:8083"
+  helix_url: "http://helix:8080"
+  s3:
+    endpoint: "http://localhost:8333"
+    access_key_id: "foundry"
+billing:
+  autumn:
+    foundry:
+      plans:
+        - code: local
+          display_name: Local
+          kinds: [postgres]
+          sync: { every: 15m, shortest: 15m, capture: [full, cursor, log], reconcile_every: 24h, refresh_every: 15m }
+foundry:
+  connectors:
+    current_key_id: local
+    allow_private_hosts: true
+  sync:
+    http: { listen: "127.0.0.1:8097" }
+    data_bucket: "foundry-data"
