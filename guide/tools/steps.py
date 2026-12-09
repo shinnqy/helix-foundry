@@ -68,11 +68,18 @@ def collect_chapters(paths):
             if chapter > stage:
                 raise ValueError(f"chapter {stage}: requires {name} from later chapter {chapter}")
 
+    for shim in PLAN.get("shims", []):
+        if shim["until"] not in STAGES:
+            raise ValueError(f"shim {shim['file']}: unknown until chapter {shim['until']}")
+
     pages = chapters()
     available = set()
     for stage, step in STAGES.items():
         added = set()
         for pattern in step.get("source", []):
+            if pattern.startswith("!"):
+                added = {path for path in added if not fnmatchcase(path, pattern[1:])}
+                continue
             matched = {path for path in paths if fnmatchcase(path, pattern)}
             if not matched:
                 raise ValueError(f"chapter {stage}: no pinned paths match {pattern}")
@@ -160,32 +167,40 @@ def implement(chapters_data, stage, destination, source_files, *, draft=False):
     by_file = defaultdict(list)
     for edit in PLAN.get("edits", []):
         if edit["file"] in source_files:
-            by_file[edit["file"]].append(edit)
+            by_file[edit["file"]].append(("edit", edit))
+    for shim in PLAN.get("shims", []):
+        if shim["file"] in source_files and stage < shim["until"]:
+            by_file[shim["file"]].append(("shim", shim))
 
     pending_files = []
-    for name, edits in by_file.items():
+    for name, entries in by_file.items():
         path = destination / name
         original = path.read_bytes().splitlines(keepends=True)
         result = []
         cursor = 0
         pending = False
-        for edit in sorted(edits, key=lambda entry: entry["lines"][0]):
-            first, last = edit["lines"]
+        for kind, entry in sorted(entries, key=lambda item: item[1]["lines"][0]):
+            first, last = entry["lines"]
+            label = entry.get("name", f"shim:{name}:{first}-{last}")
             if not cursor < first <= last <= len(original):
-                raise ValueError(f"{name}: overlapping or invalid source range for {edit['name']}")
+                raise ValueError(f"{name}: overlapping or invalid source range for {label}")
             result += original[cursor:first - 1]
-            chapter = edit["chapter"]
-            solved = chapter < stage or (chapter == stage and not draft)
-            if solved:
-                body = chapters_data[chapter][2][edit["name"]]
-                if body != b"".join(original[first - 1:last]):
-                    raise ValueError(
-                        f"{name}: {edit['name']} differs from the pinned source at {first}-{last}"
-                    )
-                result.append(body)
-            else:
-                result.append(edit["starter"].encode())
+            if kind == "shim":
+                result.append(entry["body"].encode())
                 pending = True
+            else:
+                chapter = entry["chapter"]
+                solved = chapter < stage or (chapter == stage and not draft)
+                if solved:
+                    body = chapters_data[chapter][2][entry["name"]]
+                    if body != b"".join(original[first - 1:last]):
+                        raise ValueError(
+                            f"{name}: {entry['name']} differs from the pinned source at {first}-{last}"
+                        )
+                    result.append(body)
+                else:
+                    result.append(entry["starter"].encode())
+                    pending = True
             cursor = last
         result += original[cursor:]
         path.write_bytes(b"".join(result))
@@ -229,24 +244,41 @@ def chapter_changes(chapters_data, stage):
     source, whole, _ = chapters_data[stage]
     earlier = [number for number in STAGES if number < stage]
     previous = snapshot(chapters_data, earlier[-1]) if earlier else {}
-    additions = {name for name in source if name not in previous or previous[name] is not None}
+    expiring = {
+        shim["file"]
+        for shim in PLAN.get("shims", [])
+        if shim["until"] == stage and shim["file"] in previous
+    }
+    additions = {name for name in source if name not in previous or previous[name] is not None} | expiring
     implementations = {edit["file"] for edit in PLAN.get("edits", []) if edit["chapter"] == stage}
     return additions, set(whole) | implementations, previous
 
 
 def support(chapters_data, stage, workspace):
     additions, _, previous = chapter_changes(chapters_data, stage)
+    earlier = [number for number in STAGES if number < stage]
+    expiring = {
+        shim["file"]
+        for shim in PLAN.get("shims", [])
+        if shim["until"] == stage and shim["file"] in previous
+    }
     with tempfile.TemporaryDirectory(prefix="foundry-guide-support-") as tmp:
         scratch = Path(tmp) / "source"
         build(chapters_data, stage, scratch, draft=True, only=additions)
+        prev_scratch = None
+        if expiring and earlier:
+            prev_scratch = Path(tmp) / "prev"
+            build(chapters_data, earlier[-1], prev_scratch, draft=False, only=expiring)
         installed = 0
         for name in sorted(additions):
             origin = scratch / name
             target = workspace / name
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists() or target.is_symlink():
-                earlier = previous.get(name)
-                if earlier is not None and target.is_file() and not target.is_symlink() and target.read_bytes() == earlier:
+                earlier_bytes = previous.get(name)
+                if earlier_bytes is None and prev_scratch is not None and name in expiring:
+                    earlier_bytes = (prev_scratch / name).read_bytes()
+                if earlier_bytes is not None and target.is_file() and not target.is_symlink() and target.read_bytes() == earlier_bytes:
                     shutil.copy2(origin, target)
                     installed += 1
                 continue

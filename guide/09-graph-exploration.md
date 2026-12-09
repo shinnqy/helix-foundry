@@ -408,7 +408,7 @@ func (s *Service) foundryFactQuote(ctx context.Context, o *foundrymodel.FoundryO
 cd "$LEARN/backend"
 go build ./...
 go test ./services/foundry-read/...
-go test ./api -run 'TestListFoundryReviews|TestReviewLabel'
+go test ./api -run 'TestListFoundryReviews|TestFoundryFactQuote|TestSaveFoundryReviewLabel'
 python3 "$UPSTREAM/guide/tools/steps.py" check 09 "$LEARN"
 ```
 

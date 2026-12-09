@@ -6,7 +6,7 @@
 3. 同步多张关联表（如 `accounts` 和 `subscriptions`）时怎么避免读出悬空外键？
 4. 怎么把数据落成 S3 不可变快照，做到“行序变了、内容没变就不重写；内容变了精准算出 Delta 批次”？
 
-**本章的做法（按需引入 + 代表性选材）**：`steps.py support 03` 只引入数据接入层及其直接依赖（`pkg/secretbox`、`snapshot`、`filesource`、`events`、`store/model`、`config`、`connector` 等，此时依然**不**引入 MySQL `store`、API 或后台 Worker）。`backend/connector/` 里有 15 种连接器（PG、MySQL、S3、Events 及 11 种高度雷同的 SaaS 连接器）；按照融合路线，11 个雷同 SaaS 连接器直接作为上游配套复用，本章集中手写最具代表性的 **9 个核心生产函数**——安全密封 `secretbox`（3）、SSRF `Guard`（2）、PostgreSQL 一致性快照与行流读（2）、不可变快照摘要与差分 `snapshot`（2）。
+**本章的做法（极简按需引入 + 代表性选材）**：`backend/connector/` 原仓有 79 个文件（含 12 个高度雷同的 SaaS/MySQL 连接器与 39 个测试文件）。如果第 3 章全盘铺开，初学者立刻会被几十个雷同文件淹没。因此本章 `steps.py support 03` **只引入 3 类最具代表性的连接器**（`postgres`、`s3`、`events` 及公共底座共 15 个文件，`connector.NewCatalog` 先用精简注册表过渡），把其余 12 个雷同 SaaS 连接器和非本章单测全部推迟到第 12 章统一补齐！本章集中手写最具代表性的 **9 个核心生产函数**——安全密封 `secretbox`（3）、SSRF `Guard`（2）、PostgreSQL 一致性快照与行流读（2）、不可变快照摘要与差分 `snapshot`（2）。
 
 ```text
 先看哪一层要改（第 3 章 9 个手写单元）：
@@ -358,7 +358,8 @@ func Compare(prevPath string, w *Writer, windowed bool, batch *BatchWriter) (Cou
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./pkg/secretbox/... ./snapshot/... ./connector -run 'TestGuard|TestPostgres'
+go test ./pkg/secretbox/... ./snapshot/...
+go test ./connector -run 'TestGuard'
 python3 "$UPSTREAM/guide/tools/steps.py" check 03 "$LEARN"
 ```
 

@@ -1,15 +1,15 @@
 # 第 12 章：全栈合拢、前端复用与最终验收
 
-**上一章留下的状态**：你已经亲手把 Helix Foundry 后端最核心的 **60 个生产函数** 从第 2 章一路填回到第 11 章，整个 `backend/` 已经和原项目固定提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8` 完全一致。
+**上一章留下的状态**：你已经亲手把 Helix Foundry 后端最核心的 **60 个生产函数** 从第 2 章一路填回到第 11 章，完整后端单进程总装 `cmd/foundry` 也已编译跑通。为了让第 2～11 章的学习过程始终保持极简聚焦，我们在核心章节里特意延后了 12 个雷同 SaaS/MySQL 连接器、300+ 非核心单测与 `testdata/`、未嵌入的 Proto/Contract 契约文件、外围 `services/foundry-events/` 以及前端站点。
 
 **本章要做的事**：
-1. 按约定直接复用复制前端站点（`src/`、`public/`、`Dockerfile`、`package.json` 等）、本地订阅代理（`agent-host/`）和业务接入样例（`examples/ask_tool.py`），让 `$LEARN` 合拢成一个完整可启动的全栈工程；
+1. 运行 `steps.py support 12 "$LEARN"` 一键补齐全部剩余雷同连接器（自动恢复完整的 15 连接器 `connector.NewCatalog`）、全套后端测试、契约文件、前端站点（`src/`、`public/`、`Dockerfile`、`package.json` 等）、本地订阅代理（`agent-host/`）和业务接入样例（`examples/ask_tool.py`），让 `$LEARN` 合拢成与固定提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8` 逐字节一致的完整全栈工程；
 2. 跑通最终四项整仓验收：**`steps.py audit 12`**、**`steps.py check 12`**、**`go build ./...` / `go vet ./...`** 以及 **本地 Docker 全栈启动**；
 3. 留下一份实战高频排错清单、架构已知边界和自查题，方便你后续独立开发类似系统时随时查阅。
 
-## 12.1 一键合拢前端与辅助工具
+## 12.1 一键补齐雷同连接器、完整测试与前端
 
-本章没有新的手写函数，直接用 `steps.py support 12` 把前端、本地代理和示例脚本复制到 `$LEARN`：
+本章没有新的手写函数，直接用 `steps.py support 12` 补齐剩余全部上游文件并合拢到 `$LEARN`：
 
 ```bash
 python3 "$UPSTREAM/guide/tools/steps.py" support 12 "$LEARN"

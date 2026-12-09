@@ -438,8 +438,9 @@ WHERE id=? AND deleted_at IS NULL AND current_version_id <=> ?`, versionID, onto
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./ontology/... ./store/model -run 'TestFoundryNormName|TestFoundryReviewDecision'
-go test ./syncer/... -run 'TestReadMode|TestSyncer'
+go test ./ontology/...
+go test ./store/model -run 'TestFoundryNormName|TestFoundryReviewDecision'
+go test ./syncer -run 'TestSyncerChanges|TestSyncerPushed'
 python3 "$UPSTREAM/guide/tools/steps.py" check 05 "$LEARN"
 ```
 

@@ -269,7 +269,9 @@ import Note from './Note'\nNorthwind 承诺 {5000} 美元抵扣。
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./filesource/... ./document/...
+go test ./filesource -run 'TestBudget|TestSchema|TestLayout'
+go test ./document -run 'TestBlankMDX'
+go test ./document/read -run 'TestPDF'
 python3 "$UPSTREAM/guide/tools/steps.py" check 04 "$LEARN"
 ```
 

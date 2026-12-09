@@ -315,12 +315,12 @@ func Public(answer json.RawMessage) (json.RawMessage, error) {
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./dashboard/... ./integration -run 'TestHTTP'
-go test ./local -run 'TestIntegration'
-go test ./workers/foundry-ask-worker -run 'TestRun|TestWithin|TestAsk'
+go test ./dashboard/...
+go test ./integration -run 'TestHTTP'
+go test ./workers/foundry-ask-worker -run 'TestAnswer|TestGranteeQuestions'
 python3 "$UPSTREAM/guide/tools/steps.py" check 10 "$LEARN"
 ```
 
 所有单测绿灯且 `steps.py check 10 "$LEARN"` 通过！
 
-**最后一个核心症状出现了**：从接入、建本体、写图库、数据治理、图探索到业务层多出口召回全部跑通了！但怎么科学评测：外部 Agent 接了我们的图谱后到底有没有真的被帮到？改了一条本体规则到底影响了多少条线上数据？客户填的自定义模型或 Ollama 到底支不支持严格工具调用？第 11 章，我们亲手实现**六层生产级评测与质量门禁体系**的最后 4 个核心后端单元！
+**最后一个核心症状出现了**：从接入、建本体、写图库、数据治理、图探索到业务层多出口召回全部跑通了！最后还差两步：怎么科学评测（用例裁判、价值漏斗、模型活体探针、实景图规则干跑），以及如何把第 2 章的最小骨架正式升级为装配全部子系统的生产 `cmd/foundry`？第 11 章，我们一口气完成**六层评测体系与完整后端单进程总装**！

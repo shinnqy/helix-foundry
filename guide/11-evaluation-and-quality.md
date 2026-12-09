@@ -690,7 +690,7 @@ go build ./...
 go test ./workers/foundry-ask-worker -run 'TestAssess|TestProbe'
 go test ./workers/foundry-ontology-worker -run 'TestRevise'
 go test ./api -run 'TestWorkflowInsights'
-go test ./cmd/foundry -run 'TestRun|TestConfig|TestSecrets'
+go test ./cmd/foundry -run 'TestServe|TestInitSecrets|TestBakedConfig'
 python3 "$UPSTREAM/guide/tools/steps.py" check 11 "$LEARN"
 ```
 

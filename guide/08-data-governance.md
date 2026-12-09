@@ -441,8 +441,9 @@ func (p Part) Holds(before Part) bool {
 ```bash
 cd "$LEARN/backend"
 go build ./...
-go test ./automation/... ./access/... ./store/model -run 'TestFoundryHeal'
-go test ./workers/foundry-heal-worker/... ./workers/foundry-graph-worker -run 'TestDecision'
+go test ./automation/...
+go test ./access -run 'TestGrants|TestPart'
+go test ./store/model -run 'TestFoundryHeal'
 python3 "$UPSTREAM/guide/tools/steps.py" check 08 "$LEARN"
 ```
 

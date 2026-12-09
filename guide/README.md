@@ -10,10 +10,10 @@
    - 第 2 章从**仅 11 个文件**的最小可运行骨架起步（`pkg/log`、`server/endpoint`、`server/tasks` + 手写最小 `cmd/foundry/main.go`），绝不在一开头就把 700 多个文件倾倒给初学者！
    - 随后每学一个子系统，`steps.py support <章> "$LEARN"` 只按真实 Go 包依赖（DAG）增量引入该章需要的包，并把尚未学到的核心函数自动挖空为 `panic("implement ...")` 桩（`format_source.go` 自动清理临时未用 import，保证**从第 2 章到第 12 章每一章都能直接 `go build ./...`**）。
    - 全指南聚焦后端（`backend/`），精选 **60 个核心生产函数（横跨 34 个核心 Go 文件、2,447 行原项目真实源码）**；第 11 章所有子系统齐备后，把第 2 章的最小骨架正式升级为真正的全功能生产入口 `cmd/foundry`。
-2. **雷同实现与前端直接配套复用**：
-   - 15 种连接器里我们重点手写通用安全底座（`secretbox`、`guard`）、PostgreSQL 快照/拷贝、`snapshot` 摘要差分与 `syncer` 增量决策，其余 11 个高度雷同的 SaaS 连接器由 `support` 直接从上游带入。
+2. **极简学习面 + 雷同实现、无关单测与前端全部延后至第 12 章补全**：
+   - 第 3 章只引入 **3 类代表性连接器**（PostgreSQL、S3、Events，共 15 个文件），其余 12 个高度雷同的 SaaS/MySQL 连接器、300+ 非本章单测与 `testdata/`、83 个历史 SQL 迁移（延后至第 11 章）、未嵌入的 Proto/Contract Schema 文件以及非核心外围 CRUD 全部从核心教学章节剥离（由 `steps.toml` 的 `!pattern` 排除与轻量 `[[shims]]` 过渡保证每章编译绿灯）。
    - 认证登录、计费订阅、邮件提醒、营销着陆页等非核心外围逻辑不手写。
-   - 前端（`src/`、`public/`、`Dockerfile` 等）与本地代理 `agent-host/` 在第 12 章通过 `support 12` 直接完整复制到你的学习目录，合拢成与原项目固定提交逐字节一致的全栈工程。
+   - 第 12 章运行 `steps.py support 12 "$LEARN"` 一键补齐全部 12 个雷同连接器（自动恢复完整 15 连接器 `NewCatalog`）、全套测试、契约、前端（`src/`、`public/`、`Dockerfile` 等）与本地代理 `agent-host/`，合拢成与原项目固定提交 **1,444 文件逐字节一致**的完整全栈工程。
 
 ## 准备环境与工作流
 
@@ -50,20 +50,20 @@ python3 "$UPSTREAM/guide/tools/steps.py" check 03 "$LEARN"
 
 每一章都由上一章留下的“症状”自然引出：
 
-| 章 | 症状 / 问题 | 本章手写的核心后端单元（共 60 个） | 累计文件数 | 验收方式 |
+| 章 | 症状 / 问题 | 本章手写的核心后端单元（共 60 个） | 累计文件数（本章新增） | 验收方式 |
 | --- | --- | --- | --- | --- |
 | [1](01-the-big-picture.md) | 我想把分散的库和文档变成可追溯、可推理的知识图谱 | 全局地图、四层架构、核心术语、本地环境 | 0 | 环境与依赖就绪 |
-| [2](02-walking-skeleton.md) | 目录是空的，怎么先用最少文件跑通健康探针、节拍器与停机？ | `tasks.Tick`（1）+ 最小骨架 `cmd/foundry/main.go` | **11** | `go build ./...` + `go run` 探活 |
-| [3](03-connectors-and-sync.md) | 怎么安全接多源数据并做全量快照与增量差分？ | `secretbox`（3）、`guard`（2）、`postgres` 快照/行读（2）、`snapshot` Digest/Compare（2）（共 9） | 199 | `secretbox` / `snapshot` / `connector` 单测 |
-| [4](04-files-and-documents.md) | 除了数据库还有 CSV/Parquet/PDF/MDX，怎么防 OOM 与错位？ | `budgetReader.Read`、`filesource.join`、`BlankMDX`/`mdxBlanker.run`、`PDFs.Text`（共 5） | 211（+12） | `filesource` / `document` / `document/read` 单测 |
-| [5](05-ontology-modeling.md) | 怎么持久化任务队列、决策增量同步，并定义本体、规则与版本？ | `store.claimLease`、`syncer.readMode`、`ontology.Parse`/`Validate`、`FoundryNormName`、`SetCurrentOntologyVersion`（共 6） | 412 | `ontology` / `syncer` / `store/model` 单测 |
-| [6](06-ontology-agent-pipeline.md) | 手写大本体太慢，如何安全编排 Ontology Agent 多轮建模与路由？ | `TableSourceID`、`ParseDocumentRoutes`、`NewModelKey`、`LoadRefusal`、`Generator.Run`（共 5） | 544 | `ontologyagent` 单测 |
-| [7](07-helixdb-and-knowledge-graph.md) | 怎么安全写入 HelixDB、增量 Diff Reload 并防双写脑裂？ | `helixgateway.Query`、`graphproxy`（4）、`AskingQuery`、`fitsChangeFile`、`renewLease`（共 8） | 583（+39） | `helixgateway` / `graphproxy` / `foundry-graph-worker` 单测 |
-| [8](08-data-governance.md) | 抽取有歧义、本体会落后、自动化怕死循环、成员要按源隔离 | `decisions`、`FoundryHealFinding.Next`、`heal.audit`、`automation.topological`、`Grants.Covers`/`Part`/`Holds`（共 7） | 615（+32） | `automation` / `access` / `heal` / `decisions` 单测 |
-| [9](09-graph-exploration.md) | 业务探索要实时规则推理、防超级节点、还要精确查审核与引文 | `foundry-read.Read`/`acquire`、`ListFoundryReviews`、`foundryFactQuote` + 前端复用说明（共 4） | 772 | `services/foundry-read` / `api` 单测 |
-| [10](10-business-recall.md) | 业务系统、外部 Agent 和看板如何安全、幂等、可追溯地召回？ | `askworker.run`/`within`、`serveHTTP`/`httpClientToken`、`integrationHosts`、`dashboard.PublicQuery`/`Public`（共 7） | 816（+44） | `integration` / `local` / `dashboard` / `ask-worker` 单测 |
-| [11](11-evaluation-and-quality.md) | 如何量化评测质量，并把全部子系统总装进生产 `cmd/foundry`？ | `assessor.attempt`、`insightTotals`、`prober.probe`、`reviser.run` + 生产 `main`/`run`/`openDB`/`serve`（共 8） | 896（+80） | `ask-worker` / `ontology-worker` / `api` / `cmd/foundry` 单测 |
-| [12](12-troubleshooting-and-next-steps.md) | 全栈合拢：复制前端与 `agent-host`，排错清单与整仓最终验收 | `support 12` 引入前端与辅助工具，0 手写，整仓最终验收 | 1,444 | `steps.py audit 12` + `check 12` + `go build ./...` |
+| [2](02-walking-skeleton.md) | 目录是空的，怎么先用最少文件跑通健康探针、节拍器与停机？ | `tasks.Tick`（1）+ 最小骨架 `cmd/foundry/main.go` | **11**（+11） | `go build ./...` + `go run` 探活 |
+| [3](03-connectors-and-sync.md) | 怎么安全接多源数据并做全量快照与增量差分？ | `secretbox`（3）、`guard`（2）、`postgres` 快照/行读（2）、`snapshot` Digest/Compare（2）（共 9） | **90**（+79） | `secretbox` / `snapshot` / `connector` 单测 |
+| [4](04-files-and-documents.md) | 除了数据库还有 CSV/Parquet/PDF/MDX，怎么防 OOM 与错位？ | `budgetReader.Read`、`filesource.join`、`BlankMDX`/`mdxBlanker.run`、`PDFs.Text`（共 5） | **105**（+15） | `filesource` / `document` / `document/read` 单测 |
+| [5](05-ontology-modeling.md) | 怎么持久化任务队列、决策增量同步，并定义本体、规则与版本？ | `store.claimLease`、`syncer.readMode`、`ontology.Parse`/`Validate`、`FoundryNormName`、`SetCurrentOntologyVersion`（共 6） | **158**（+53） | `ontology` / `syncer` / `store/model` 单测 |
+| [6](06-ontology-agent-pipeline.md) | 手写大本体太慢，如何安全编排 Ontology Agent 多轮建模与路由？ | `TableSourceID`、`ParseDocumentRoutes`、`NewModelKey`、`LoadRefusal`、`Generator.Run`（共 5） | **210**（+52） | `ontologyagent` 单测 |
+| [7](07-helixdb-and-knowledge-graph.md) | 怎么安全写入 HelixDB、增量 Diff Reload 并防双写脑裂？ | `helixgateway.Query`、`graphproxy`（4）、`AskingQuery`、`fitsChangeFile`、`renewLease`（共 8） | **241**（+31） | `helixgateway` / `graphproxy` / `foundry-graph-worker` 单测 |
+| [8](08-data-governance.md) | 抽取有歧义、本体会落后、自动化怕死循环、成员要按源隔离 | `decisions`、`FoundryHealFinding.Next`、`heal.audit`、`automation.topological`、`Grants.Covers`/`Part`/`Holds`（共 7） | **252**（+11） | `automation` / `access` / `store/model` 单测 |
+| [9](09-graph-exploration.md) | 业务探索要实时规则推理、防超级节点、还要精确查审核与引文 | `foundry-read.Read`/`acquire`、`ListFoundryReviews`、`foundryFactQuote` + 前端复用说明（共 4） | **269**（+17） | `services/foundry-read` / `api` 单测 |
+| [10](10-business-recall.md) | 业务系统、外部 Agent 和看板如何安全、幂等、可追溯地召回？ | `askworker.run`/`within`、`serveHTTP`/`httpClientToken`、`integrationHosts`、`dashboard.PublicQuery`/`Public`（共 7） | **329**（+60） | `dashboard` / `integration` / `ask-worker` 单测 |
+| [11](11-evaluation-and-quality.md) | 如何量化评测质量，并把全部子系统总装进生产 `cmd/foundry`？ | `assessor.attempt`、`insightTotals`、`prober.probe`、`reviser.run` + 生产 `main`/`run`/`openDB`/`serve`（共 8） | **518**（+189） | `ask-worker` / `ontology-worker` / `api` / `cmd/foundry` 单测 |
+| [12](12-troubleshooting-and-next-steps.md) | 一键补齐 12 个雷同连接器、全套单测、契约与前端，整仓最终验收 | `support 12` 补齐剩余全部上游文件，0 手写，整仓最终验收 | **1,444**（+926） | `steps.py audit 12` + `check 12` + `go build/vet` |
 | [A](appendix-a-api.md) | 这个库或协议头是干什么的？ | 外部库、SQL 特性与协议头速查表 | — | 速查 |
 | [B](appendix-b-coverage.md) | 到底写过哪些函数、哪些直接配套？ | 四级覆盖清单、完整调用链、60 个手写单元精确源码行号 | — | 审计对照 |
 
