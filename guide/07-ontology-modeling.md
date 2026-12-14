@@ -1,14 +1,46 @@
 # 第 7 章：Ontology 建模、Agent 协同与版本管理
 
-现在有一份可以重读的订阅快照和一个文档集。要让 Foundry 理解“两张表说的是同一位客户”，还差两样东西：业务定义，以及定义中的字段在输入数据里的位置。
+**上一章留下的问题**：现在我们手里同时有了可重读的 6 张关系表快照（含 `SUB-2028` 的 120 席）和文档集（含 Brightmoor 订单合同）。但对系统而言，它们仍然只是一堆物理列名和文件字节——Foundry 还不知道 `accounts` 与 `subscriptions` 说的是同一位客户，也不知道该用哪列拼实体主键、该从哪些文档集里抽取合同条款。要让机器真正理解业务语义，还差两样东西：**业务定义（`ontology.toml`）**与**物理来源映射（`mappings.toml`）**，以及一套把它们固化为**不可变版本（`versionId`）**的异步生成流水线！
 
-在同一个学习目录执行 `step support 07 "$LEARN"`，用 `step files 07` 查看编辑位置。
+## 由外往里改：本章在全局中的位置
 
-## 7.1 先把一行解释给人听
+```text
+POST /ontologies/{id}:generate ─► api.Service.GenerateOntology
+                                      ├─► 校验连接器/API事件源/文档集 + 钉死每张表的 SyncID
+                                      └─► EnqueueOntologyGeneration ─► MySQL(active_key=1 + 每小时限流)
+                                                                            │
+                                                                            ▼
+foundry-ontology-worker ─► 认领 generation
+                            ├─► 样例路径（无需模型）: sampleDraft() ─► TableSourceID() 代入内置 Acme 草案
+                            └─► 生产路径（多轮协同）: ontologyagent.Generator.Run()
+                                                         ├─► SnapshotCache 准备源表与文档
+                                                         ├─► gRPC Agent.Turn (密钥走 metadata, 流式记账)
+                                                         └─► needs_input（保存状态等用户回答）| done（落不可变 versionId）
+```
 
-`SUB-2028` 是订阅，`ACC-1023` 是它所属的客户。订阅主键区分两笔订阅，客户键把它接到已有的 Account。`ontology.toml` 描述 Account、Subscription 和它们之间的关系；`mappings.toml` 说明读取哪份输入、怎样用行字段填实体键，以及一份文档能补充哪些信息。读学习目录的 `backend/sample/acme.json` 时，先只展开 `mapping.subscriptions`：`row_key` 指向订阅行，`subscription_of` 把订阅接到客户。
+## 本章任务卡
 
-把样例映射中的这两行代入一笔订阅，看两个键的用途。`source` 在生成时被替换为这张表的稳定标识。`row_key` 帮助加载器找回发生变化的行；`bind.account.key` 从该行的客户字段找到图里的 Account。
+| 维度 | 说明 |
+| --- | --- |
+| **要解决什么** | 把选定的同步表与文档集快照锁定为一次可追溯的建模输入，并通过 Ontology Agent（或免模型的样例分支）产出可供下一章加载的 `agent_bundle` 不可变版本 |
+| **要实现什么** | 动手实现 2 个函数：`api.Service.GenerateOntology`（固定提交）、`foundry-ontology-worker.sampleDraft`（固定提交）；跟读 2 个核心函数：`ontologyagent.TableSourceID`（固定提交）、`ontologyagent.Generator.Run`（固定提交） |
+| **要调用什么** | `sample.Draft`、`ontologyagent.Client.Turn`（gRPC 流式接口）、`SnapshotCache`、MySQL `EnqueueOntologyGeneration` |
+| **为什么这样做** | ① 入队瞬间把 `Tables(SyncID)` 和 `DocumentSetIDs` 钉进 `gen.Input`，即便排队期间表又重新同步了，也能准确追溯这份草案是基于哪次同步产出的；② 样例路径 `sampleDraft` 复用完全相同的队列、版本落库与加载准入，让我们在禁掉本地模型的实验环境也能走通完整主链路 |
+
+在同一个学习目录执行准备命令，查看本章需要动手填写的位置：
+
+```bash
+step support 07 "$LEARN"
+step files 07
+```
+
+## 7.1 先把一行数据映射解释给人听：`ontology.toml` 与 `mappings.toml`
+
+先用 Brightmoor 的真实订阅行把本体的两份核心文件看透：
+- **`ontology.toml`（业务语义层）**：定义业务实体（如 `Account`、`Subscription`）、属性、关系（如 `subscription_of`）和 Datalog 业务规则；
+- **`mappings.toml`（物理来源映射层）**：指明每个实体与关系读哪份物理源、用哪列做行键、怎么绑定到其他实体，以及哪些文档集路由给实体抽取。
+
+打开学习目录里的 `backend/sample/acme.json`，重点看 `mappings.subscriptions` 这一段，把它代入 `SUB-2028` / `ACC-1023` 手算一遍：
 
 ```toml
 [mappings.subscriptions]
@@ -21,11 +53,21 @@ key = { account_id = { field = "account_id", transform = ["upper"] } }
 missing = "report"
 ```
 
-生成前先解释一个取舍。`CreateOntologyVersion` 可以验证手填的 Definition v1，`SetCurrentOntologyVersion` 用调用者预期的版本号更新当前指针，避免覆盖并发修改。图加载需要另一种格式 `agent_bundle`。所以这里直接沿生成请求得到可以交给下一章的版本。[两种版本的入口](../backend/api/ontology.go)
+**逐行看这段映射在干什么：**
+- **`source = "{{table:subscriptions}}"`**：生成版本时会被替换成这张表的稳定源标识（`TableSourceID`，如 `src_a1b2c3d4e5f60708`），从此映射与易变的显示表名解耦；
+- **`row_key = ["subscription_id"]`**：告诉第 8 章的图谱加载器，用 `SUB-2028` 精准定位哪一行发生了增量变化；
+- **`bind.account.key` + `transform = ["upper"]` + `missing = "report"`**：把该行的 `account_id` 统一转大写变成 `ACC-1023`，去图里绑定对应的 `Account` 节点；如果发现引用的客户根本不存在，不静默丢弃，而是明确 `report` 记入数据质量报告！
 
-## 7.2 从生成请求固定输入
+> **两种版本格式的取舍**：[api/ontology.go](../backend/api/ontology.go) 里还有手写 JSON 格式 `foundry_v1`（通过 `CreateOntologyVersion` 校验、用 `SetCurrentOntologyVersion` 乐观锁 CAS 切换当前指针），但真正能交给图谱引擎加载并运行规则的版本格式是 **`agent_bundle`**。因此本章直接沿 `:generate` 入口生成一份可交付给第 8 章的 `agent_bundle` 版本。
 
-写 `GenerateOntology` 时沿三处变量读：`o` 决定本体和工作区，`gen.Input.Tables` 为每张表记住连接器、表名和同步 ID，`DocumentSetIDs` 指定允许读取哪些集合。即使生成排队期间又同步了数据，请求所引用的输入也能追溯。
+## 7.2 从生成请求固定输入：`GenerateOntology`
+
+写 `GenerateOntology` 时，抓住三条核心脉络：
+1. **`o` 确定归属**：查出存活本体 `o`，检查目标长度、`load_when_ready` 写权限与首次草稿前置条件（非样例请求还会检查工作区是否配置了 AI 提供方）；
+2. **输入清单快照化**：遍历用户选中的连接器、API 事件源（区分 `STRUCTURED` 表映射与 `EXTRACTION` 文档抽取两种模式）和文档集，把每张表的 `(ConnectorID, TableName, SyncID)` 全部钉死进 `gen.Input.Tables`，把文档集 ID 写入 `gen.Input.DocumentSetIDs`；
+3. **幂等与限流落库**：先查是否已有活跃生成任务，再由 `EnqueueOntologyGeneration` 在数据库事务里按 `active_key` 唯一键和每小时配额（`perHour`）原子入队；**入队成功之后**才调用标题生成，绝不让被限流拒绝的请求白花标题模型的钱！
+
+在 `backend/api/ontology_generations.go` 实现 `GenerateOntology`：
 
 <details>
 <summary>api/ontology_generations.go · (s *Service) GenerateOntology（动手实现，固定提交）</summary>
@@ -261,7 +303,18 @@ func (s *Service) GenerateOntology(ctx context.Context, req *foundryv1.GenerateO
 
 </details>
 
-后台接走 generation 后，普通草案由 `Generator.Run` 准备输入、检查协议、发起一轮生成并解释结果。`needs_input` 会保存待回答的问题，回答沿同一 generation 继续。样例走 `sampleDraft`，将六张表的稳定 source ID 和文档集 ID 代入仓库已经保存的草案。它同时保留了生产的队列、版本落库和加载准入，适合在禁用模型时跟写。
+**逐行看 `GenerateOntology`：**
+- **样例分支豁免 AI 检查（`req.GetSample() == ""` 才调 `requireAI`）**：保证教学与产品试用环境无需配置商业 LLM 也能走完建库、生成、版本入库全链路，同时严格校验样例所需的 6 张表是否都已同步。
+- **记录 `BaseVersionID = *o.CurrentVersionID`**：如果本体已有老版本，记录基线版本号，下游 Agent 就能只针对“新加入的表或文档集”增量发问，而不是推倒重来。
+- **标题失败绝不拖垮生成任务**：`SetOntologyGenerationTitle` 出错只打 `Warn` 日志，主流程照常返回已入队的 `generation.id`。
+
+## 7.3 后台如何生成草案：`sampleDraft`、`TableSourceID` 与 `Generator.Run`
+
+后台 `foundry-ontology-worker` 领走这条 `generation` 后，走两条殊途同归的路径：
+- **样例路径（`sampleDraft`）**：把 `gen.Input.Tables` 里 6 张真实同步表用 `TableSourceID` 算出稳定源标识，再把 `DocumentSetIDs[0]` 一并代入仓库内置的 Acme 样例草案，立刻产出格式为 `agent_bundle` 的合法版本定义；
+- **真实 Agent 多轮协同路径（`Generator.Run`）**：走 gRPC 调用外部 Ontology Agent 的 `Turn` 流式接口，支持 `needs_input` 挂起等待业务方回答问题后再续跑，直到 `done` 落库！
+
+在 `backend/workers/foundry-ontology-worker/task.go` 实现 `sampleDraft`：
 
 <details>
 <summary>workers/foundry-ontology-worker/task.go · sampleDraft（动手实现，固定提交）</summary>
@@ -288,6 +341,9 @@ func sampleDraft(gen *model.OntologyGeneration) (ontologygen.Result, error) {
 ```
 
 </details>
+
+接着跟读两个已就位的关键函数——`TableSourceID` 与完整多轮建模状态机 `Generator.Run`：
+
 <details>
 <summary>ontologyagent/ask.go · TableSourceID（跟读已有函数，固定提交）</summary>
 
@@ -479,9 +535,18 @@ func (g *Generator) Run(ctx context.Context, gen *model.OntologyGeneration) (ont
 
 </details>
 
-## 7.3 生成一份可交付的版本
+**逐行看 `TableSourceID` 与 `Generator.Run`（五个核心工程亮点）：**
+1. **`TableSourceID` 用 `connectorID + "\x00" + table` 做 SHA-256 前 8 字节编码**：中间插空字节 `\x00` 彻底杜绝拼接碰撞（如 `("a_b", "c")` vs `("a", "b_c")`），同时把任意长度、带空格或点号的表名统一收敛成 20 字符的合法 TOML 标识符 `src_<16位十六进制>`。
+2. **流中途失败也要记账（`tokens(&result, spent)`）**：LLM 厂商对中途断流前已输出的 Token 照常计费，回调里实时记下 `spent`，即使 `g.Agent.Turn` 返回错误也不能漏账。
+3. **多轮续跑幂等键 `fmt.Sprintf("%s.%d", gen.ID, asked.DraftRev)`**：首轮用 `gen.ID`，用户回答问题后续跑按草案版本号拼接，重试绝不误重放。
+4. **`StatusSourceUnavailable` → `cache.Forget(sources)`**：一旦 Agent 报告本地工作目录里的缓存表读不到或损坏，立刻清掉对应缓存条目并重试，下次自动从 S3 重新拉取。
+5. **去重 `delete(inner, "questions")`**：顶层 `Definition.Questions` 已存了一份问题清单，删掉嵌套 `draft.questions` 里的重复副本，避免白白浪费 3 MiB 的存储上限。
 
-重新启动本章程序。先创建项目和数据库目录项，再在该数据库上创建本体。`F`、`connector-id` 和 `set-id` 都来自前面的章。下面的创建命令以新实验为起点；已创建时继续使用保存的本体 URL。
+## 7.4 验收：用前面章节的真实连接器与文档集，生成可交付的 `versionId`
+
+### 第一步：重启本章程序，创建项目、数据库目录、本体并发起生成
+
+终端一重新运行 `build_foundry` 和 `run_foundry`。操作终端沿用前面章节留下的 `$LAB/foundry-url`、`$LAB/connector-id` 和 `$LAB/set-id`（若之前已创建过本体，直接复用保存的 `$LAB/ontology-url`）：
 
 ```bash
 F=$(cat "$LAB/foundry-url")
@@ -499,7 +564,7 @@ GEN=$(jq -n --arg c "$(cat "$LAB/connector-id")" --arg s "$(cat "$LAB/set-id")" 
   foundry_api "$ONT:generate" -d @- | jq -er '.generation.id')
 ```
 
-轮询 generation 的 `resultVersionId`；将**版本**与**生成任务**分开保存。样例草案已评估过它的规则。普通草案还必须检查结束状态和规则覆盖数；`LoadRefusal` 也会拒绝无法追溯到 generation 的版本。
+### 第二步：轮询 `generation.resultVersionId`，检查不可变版本并跑完包内单测
 
 ```bash
 for i in $(seq 1 90); do
@@ -513,7 +578,21 @@ go -C "$LEARN/backend" test -count=1 ./workers/foundry-ontology-worker ./ontolog
 step check 07 "$LEARN"
 ```
 
-`versionId` 标识定义，暂时还没有可供查询的图。下一章沿这个版本发出第一条加载请求。
+预期观察：
+- 几秒内 `generation.resultVersionId` 就绪并写入 `$LAB/version-id`；
+- `GET /versions/{id}` 显示 `format: "agent_bundle"` 且 `generationId` 精确指向刚才的 `GEN`（将**生成任务**与**不可变版本**清晰解耦）；
+- 包内单测覆盖样例 worker、真实 `Generator.Run` 多轮状态机以及 `LoadRefusal` 准入门禁；
+- `step check 07 "$LEARN"` 匹配。
+
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| `:generate` 报 `the sample's table ... isn't synced` | 第 4～5 章尚未成功同步全部 6 张 Acme 表 | 检查 `GET $F/connectors/$(cat "$LAB/connector-id")` 的 `tables` 列表 |
+| 轮询 90 秒一直拿不到 `resultVersionId` | `foundry-ontology-worker` 未启动，或 `sampleDraft` 未正确拼入 6 张表的 `TableSourceID` | 查看终端一 `foundry-ontology-worker` 日志 |
+| `step check 07` 报差异 | 改动了跟读函数的原有内容 | 运行 `step diff 07` 对照检查 |
+
+**新的症状出现了**：现在我们拿到了合法的不可变版本 `$LAB/version-id`，它清清楚楚定义了 `Account`、`Subscription`、关系和规则，但这还只是一张“蓝图”——HelixDB 图数据库里一个节点和一条边都还没写进去！怎么防止重复点击产生两份重复加载、怎么拦住未评完规则的半成品草案、怎么让 `graph-worker` 钉死快照、以及在后续只改了 1 行数据时安全判断是否能走极速增量 Diff Reload？第 8 章，我们进入 **HelixDB 接入、图谱加载与增量刷新**！
 
 [上一章 · 文件源、非结构化文档与解析流水线](06-files-and-documents.md)
 

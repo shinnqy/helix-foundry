@@ -1,28 +1,36 @@
 # 附录 A：接口、标识与源码入口
 
-在操作终端使用 `F=$(cat "$LAB/foundry-url")`。它的值以 `/v1/workspaces/{workspaceId}/foundry` 结尾。`ONT=$(cat "$LAB/ontology-url")` 从第 7 章开始可用，其值以 `/ontologies/{ontologyId}` 结尾。所有请求体、状态和错误详情以[固定版本的 Foundry REST 契约](../contract/foundry.swagger.json)为准。
+写代码或跑验收命令时，遇到“这个接口挂在哪条路径”“这几个 ID 到底有什么区别”随时翻这张速查表。
 
-| 目的           | 方法与路径                                                                         | 下次要用什么                                  |
-| -------------- | ---------------------------------------------------------------------------------- | --------------------------------------------- |
-| 测试连接       | `POST $F/connectors:test`                                                          | `discovery.tables` 中的表、键和外键           |
-| 保存与重开连接 | `POST $F/connectors`、`GET $F/connectors/{id}`                                     | `connector.id`                                |
-| 手动发起同步   | `POST $F/connectors/{id}:sync`                                                     | `sync.id`                                     |
-| 等待及比较同步 | `GET $F/connector-syncs/{id}`                                                      | `sync.status`、`rowsSynced`、有变化的表       |
-| 创建文档集     | `POST $F/document-sets`                                                            | `set.id`                                      |
-| 上传           | `POST $F/documents`，向返回的 URL 发送 PUT，再 `POST $F/documents/{id}:complete`   | `document.id` 及其所属集合                    |
-| 创建本体       | `POST $F/ontologies`                                                               | `ontology.id`                                 |
-| 发起与继续建模 | `POST ${ONT}:generate`、`POST $ONT/generations/{id}:answer`                        | `generation.id`、`generation.resultVersionId` |
-| 请求加载       | `POST $ONT/loads`、`GET $ONT/loads/{id}`                                           | `load.id`、`load.versionId`、状态与 jobs      |
-| 读取图         | `POST $ONT/loads/{loadId}:read`                                                    | 每个读操作的 outcome，实体及证据              |
-| 审核与决定     | `GET $ONT/reviews`、`POST $ONT/reviews/{reviewId}:settle`                          | `reviewKey`、候选、决定和应用进度             |
-| 提问与轮询     | `POST $ONT/questions`、`GET $ONT/questions/{id}/events`、`GET $ONT/questions/{id}` | `question.id`，其 load、事件和结果            |
+在操作终端中，`F=$(cat "$LAB/foundry-url")` 指向 `/v1/workspaces/{workspaceId}/foundry`；从第 7 章起，`ONT=$(cat "$LAB/ontology-url")` 指向 `$F/ontologies/{ontologyId}`。完整请求体、枚举和错误码以[固定版本的 Foundry REST 契约](../contract/foundry.swagger.json)为准。
 
-### 三种容易混用的值
+## 一、全链路 REST 接口速查
 
-- `sync.id` 标识一次搬运；同一 `connector.id` 可以产生多次搬运。连接详情的表元数据还能告诉你当前快照由哪次同步维护。
-- `generation.id` 标识建模任务。`version.id` 标识它留下的定义。`load.id` 标识按一个版本构建的图；版本被设为 current 与加载完成是两个动作。
-- `clientToken` 由调用方为同一次操作保持稳定。它和服务端生成的实体 ID 各自有作用。不同请求是否支持幂等重放以及发生冲突时的行为，要读对应 RPC。
+| 目的 | 方法与路径 | 本步产出 / 下一步要用什么 | 对应章节 |
+| --- | --- | --- | --- |
+| 测试连接与发现表 | `POST $F/connectors:test` | `discovery.tables`（表名、列、主键与外键） | [第 3 章](03-connectors-and-sync.md) |
+| 保存与查回连接 | `POST $F/connectors`、`GET $F/connectors/{id}` | `connector.id`（重启后继续复用） | [第 3 章](03-connectors-and-sync.md) |
+| 手动发起同步 | `POST $F/connectors/{id}:sync` | `sync.id`（异步任务号） | [第 4～5 章](04-sync-and-snapshots.md) |
+| 轮询同步与看差分 | `GET $F/connector-syncs/{id}` | `sync.status`、`rowsSynced`、发生变化的表与行数 | [第 4～5 章](05-incremental-sync.md) |
+| 创建文档集 | `POST $F/document-sets` | `set.id`（可被多个本体共享引用） | [第 6 章](06-files-and-documents.md) |
+| 三段式上传文档 | `POST $F/documents` → `PUT <upload.url>` → `POST $F/documents/{id}:complete` | `document.id`、原件字节与校验状态 | [第 6 章](06-files-and-documents.md) |
+| 创建本体 | `POST $F/ontologies` | `ontology.id` | [第 7 章](07-ontology-modeling.md) |
+| 发起与续跑建模 | `POST ${ONT}:generate`、`POST $ONT/generations/{id}:answer` | `generation.id`、`generation.resultVersionId` | [第 7 章](07-ontology-modeling.md) |
+| 创建与查看加载 | `POST $ONT/loads`、`GET $ONT/loads/{id}` | `load.id`、`load.versionId`、状态与 `jobs` | [第 8 章](08-helixdb-and-knowledge-graph.md) |
+| 读取图实体与证据 | `POST $ONT/loads/{loadId}:read` | 每个读操作的 `outcome`、实体属性、规则与来源证据 | [第 9 章](09-graph-exploration.md) |
+| 拉取审核与提交裁决 | `GET $ONT/reviews`、`POST $ONT/reviews/{reviewId}:settle` | `reviewKey`、原文与候选、持久化决定及重送进度 | [第 10 章](10-data-governance.md) |
+| 发起提问与拉事件 | `POST $ONT/questions`、`GET $ONT/questions/{id}/events`、`GET $ONT/questions/{id}` | `question.id`、绑定的 `loadId`、推理事件与带引用结果 | [第 11 章](11-business-recall.md) |
 
-### JSON 与外部引擎
+## 二、最容易混淆的三组标识
 
-grpc-gateway 使用 camelCase，许多 int64 值在 JSON 中是字符串。图服务的 `readsJson` 和 `resultJson` 各自承载一层 JSON 文本。先解开外层响应，再按 [Ontology Agent 契约](../contract/ontology_agent)解析内部数据。页面如何消费这些结果可参考 [Foundry 读取类型](../src/shared/foundry-read.ts)。
+1. **`connector.id` vs `sync.id`**：`connector.id` 代表数据源本身（跨重启、跨章节一直复用）；`sync.id` 只代表**某一次数据搬运**，同一个连接可以反复触发多次同步。查询 `GET $F/connectors/{id}` 看到的表元数据会告诉你当前快照是哪次 `syncId` 发布的。
+2. **`generation.id` vs `version.id` vs `load.id`**：
+   - `generation.id` 是**一次建模任务**（可能经历多轮问答）；
+   - `version.id` 是它产出的**不可变本体定义**（`ontology.toml` + `mappings.toml`）；
+   - `load.id` 是按某个版本在**某一时刻的数据快照上构建出的具体图实例**——把版本设为 `current` 与加载完成进图库是两个独立动作。
+3. **`clientToken`（客户端幂等键）vs 服务端实体 ID**：`clientToken` 由调用方为同一点击动作保持不变，用于网络超时重放时取回同一个 `load` / `question`；一旦拿同一个 `clientToken` 换了不同的版本或问题内容，服务端会直接报 `InvalidArgument` 拒绝。
+
+## 三、JSON 编码与双层契约注意事项
+
+- **grpc-gateway 约定**：所有 REST JSON 字段统一为 `camelCase`，且 `int64` 数值在 JSON 里默认序列化为**字符串**（如 `"1"`），写 `jq` 断言时注意类型匹配。
+- **双层 JSON 载荷**：`ReadFoundryGraph` 的 `readsJson` / `resultJson` 以及问答结果 `resultJson` 外层是字符串、内层才是符合 [Ontology Agent 契约](../contract/ontology_agent)的 JSON 载荷；先解开外层字段，再按契约解析内层。前端消费类型可对照 [src/shared/foundry-read.ts](../src/shared/foundry-read.ts)。

@@ -1,16 +1,53 @@
 # 第 12 章：质量评测、全栈合拢与最终验收
 
-“Brightmoor 要减到 80 席”只回答了一部分。终章把用户问题、一次运行实际用到的版本和引用放到一起。先证明业务事实，再看 Foundry 怎样记录一项使用任务是否得到帮助。
+**上一章留下的问题**：第 11 章已经能通过 Ask 吐出自然语言答案，但如果系统只说一句“Brightmoor 想减到 80 席，提前 30 天通知”，你怎么确定它没有把“客户的续约愿望（80 席）”错当成“当前已生效的付费席位（120 席）”？又怎么确定它引用的“30 天”是合同第 1 页的通知条款，而不是同一页上那句“发票逾期 30 天”？放眼整个企业工作流，管理者更需要一份量化仪表盘：**哪些工作流真的用上了本体？评测结论是“有帮助”还是“有遗漏/自相矛盾”？**
 
-在同一个学习目录执行 `step support 12 "$LEARN"`，用 `step files 12` 查看编辑位置。
+此外，为了让前面 11 章保持极简聚焦，我们把重复的连接器驱动、完整配置、全套配套测试、契约文件和前端站点留到了最后——本章将一键合拢成与固定提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8` **逐字节一致的完整全栈工程**！
 
-## 12.1 给业务答案找三个可以证伪的依据
+## 由外往里改：本章在全局中的位置
 
-| 答案中的判断                                 | 核验位置                                         | 会被发现的错误                 |
-| -------------------------------------------- | ------------------------------------------------ | ------------------------------ |
-| 当前购买 120 席                              | `ACC-1023 → SUB-2028` 的 `subscriptions.seats`   | 把愿望写成已生效的订阅         |
-| 希望续约时减到 80 席                         | `Brightmoor renewal call 2026-10-21.md` 的请求段 | 把数据库行误引为客户原话       |
-| 书面通知至少提前 30 天，纪要给出 10 月 31 日 | 订单合同第一页条款 1、2，纪要的 Notice 段        | 误引同页“发票逾期 30 天”的条款 |
+```text
+业务工作流运行结束（含第 9 章 ReadFoundryGraph 与第 11 章 AskFoundryQuestion 记下的调用轨迹）
+    │
+    ▼
+foundry-ask-worker (assessor) ──► attempt()
+                                    ├─► 空调用 run（len(Calls)==0）直接 Skipped（$0 费用！）
+                                    ├─► 月度评测预算检查 + 契约版本等待（不耗 MaxAttempts）
+                                    └─► gRPC Agent.Assess（LLM-as-a-Judge 逐条声明打标：supported/unsupported/contradicted）
+                                              │
+                                              ▼
+api/workflow_insights.go ───────► insightTotals() ──► 5 阶段价值漏斗（Runs → Used → Assessed → Helped + 缺口分类）
+
+全栈合拢: step support 12 ─► 恢复全部驱动/配置/前端/契约 ─► step audit 12 + step check 12 + go build/vet
+```
+
+## 本章任务卡
+
+| 维度 | 说明 |
+| --- | --- |
+| **要解决什么** | 建立可证伪的业务事实验证方法与生产级工作流自动评测/价值漏斗统计，并将学习工程收敛为与固定提交逐字节一致的完整全栈项目 |
+| **要实现什么** | 动手实现 2 个函数（均为固定提交）：`foundry-ask-worker.assessor.attempt`、`api.insightTotals` |
+| **要调用什么** | `ontologyagent.Client.Assess` / `DecodeAssessResult`、MySQL `SumFoundryWorkflowAssessmentSpend`、全仓 `steps.py audit/check` + `go vet` |
+| **为什么这样做** | ① 评测本身要花模型费，必须拦截空调用 run 与月度超额预算，并对旧版 Agent 宽容等待不扣重试次数；② 统计漏斗把“运行总数 / 实际调用本体的次数 / 完成评测次数 / 真正有帮助次数”和“每条声明的支撑度”拆开看，彻底杜绝虚荣指标 |
+
+在同一个学习目录执行准备命令，查看本章需要动手填写的位置：
+
+```bash
+step support 12 "$LEARN"
+step files 12
+```
+
+## 12.1 走一遍：给 Brightmoor 续约答案找三个可以证伪的硬依据
+
+回到第 1 章开头的问题，任何一份合格的业务答案都必须能经受下面三项可证伪核验——漏掉证据、把客户愿望当成已生效订阅、或者引错同页条款，全部算作缺项：
+
+| 答案中的关键判断 | 权威核验位置 | 这项核验能抓出什么错误 |
+| --- | --- | --- |
+| 当前付费席位是 **120 席**，到期日 2026-11-30 | `ACC-1023 → SUB-2028` 的 `subscriptions.seats` 与 S3 快照 | 把电话里的减席愿望误当成已生效合同 |
+| 客户希望续约时减到 **80 席** | `Brightmoor renewal call 2026-10-21.md` 的请求段 | 把数据库行误引为客户口头诉求 |
+| 书面通知至少提前 **30 天**（纪要折算为 10 月 31 日） | 订单合同 PDF 第 1 页条款 1、2 与纪要的 Notice 段 | 误引同一页上“发票逾期 30 天”的无关条款 |
+
+现在直接用你前面几章沉淀下来的真实数据库、S3 快照、WASM PDFium 读取器和纪要原文跑一遍端到端核验：
 
 ```bash
 db exec -T postgres psql -U acme -d acme -c \
@@ -21,11 +58,11 @@ go -C "$LEARN/backend" test -count=1 -v "$LAB/contract_test.go"
 rg -n '120 seats to 80|31 October' "$LEARN/backend/sample/acme/Brightmoor renewal call 2026-10-21.md"
 ```
 
-这里能直接核对的是确定的业务事实。如果外部引擎提供了答案，再逐项核对它返回的 load、源行或文档引用；漏掉证据、混淆当前与未来都应计作缺项。
+## 12.2 从一项工作流运行进入生产评测：`assessor.attempt` 与 `insightTotals`
 
-## 12.2 从一项使用任务进入评测
+在真实生产中不可能全靠人工逐条查 SQL 和 PDF，Foundry 在 `workers/foundry-ask-worker/assess.go` 里内置了自动化裁判流水线（`assessor.tick → run → attempt`）：收集某次 workflow 运行的输入、输出、第 9/11 章记录的全部读/问轨迹以及对应 `load` 的本体定义，送给 Agent 的 `Assess` 接口逐条打标；再由 `api/workflow_insights.go` 中的 `insightTotals` 聚合成面向管理者的价值漏斗！
 
-在 `workers/foundry-ask-worker/assess.go` 读 `assessor.tick → run → attempt`。被评估的对象是一项 workflow 的一次运行。`request` 收集输入、输出、调用记录，以及它实际读取的 load 对应的本体定义。模型给出结论后，worker 验证结果，再记录已完成、可重试或失败的状态。`GetFoundryWorkflowInsights` 汇总这些记录，区分真正调用过本体与没有调用的运行。
+在 `backend/workers/foundry-ask-worker/assess.go` 实现 `attempt`，在 `backend/api/workflow_insights.go` 实现 `insightTotals`：
 
 <details>
 <summary>workers/foundry-ask-worker/assess.go · (a *assessor) attempt（动手实现，固定提交）</summary>
@@ -189,16 +226,24 @@ func insightTotals(runs []*foundrymodel.FoundryWorkflowInsightRun) *foundryv1.Fo
 
 </details>
 
-`TestAssessorAssessesARun` 的夹具问的是 Globex 的续约，记录的是 `helpful` 和一项遗漏。打开该测试，特别核对 `requestID`、定义版本和被计入的调用类型。它证明评测数据的组装和写回。修改本体的独立评测在 ontology worker 的 `reviser.run`，它还检查规则是否全部评估过。
+**逐行看 `assessor.attempt` 与 `insightTotals`：**
+1. **`len(request.Calls) == 0` 直接 `Skipped`（零成本）**：如果某次业务工作流自始至终没调过一次本体读或问，没有可评内容，立刻跳过省掉全部评测费用。
+2. **滚动升级友好（`waitForAgent`）**：当后台刚升级新后端、而旁路 Ontology Agent 容器还没来得及升级（契约版本不匹配或返回 `Unimplemented`）时，用 `waitForAgent` 等待升级且**不消耗 `MaxAttempts`**！
+3. **无论成功还是 `result.Failure != ""` 都记下 `spentNow`（美元微元）**：确保工作区月度预算统计精确无漏账。
+4. **`insightTotals` 的单 run 缺口去重（`named := map[string]bool{}`）**：如果某次运行里出现了 3 个同类型的缺口，按“受影响的运行次数”计作 `1` 而不是 `3`，并按固定枚举顺序输出 `Verdicts` 和 `GapKinds`，让前端图表顺序完全稳定！
+
+运行评测与本体修订干跑（`reviser.run` 拦截未评测规则）的核心单测——打开 `TestAssessorAssessesARun` 时特别留意 `requestID`、版本定义和被计入的调用类型：
 
 ```bash
 go -C "$LEARN/backend" test -count=1 ./workers/foundry-ask-worker -run 'Test(AssessorAssessesARun|AssessCallsAreTheContractsShape)$'
 go -C "$LEARN/backend" test -count=1 ./workers/foundry-ontology-worker -run '^TestRevisionRefusesUnevaluatedRules$'
 ```
 
-## 12.3 把完整工程与固定源码合拢
+## 12.3 把完整工程与固定源码合拢，完成最终整仓验收
 
-前几章逐次加入的是产品的服务和 worker。本章恢复其余驱动、完整配置和配套测试，同时补齐前端、mock 和契约。沿 `cmd/foundry/run.go` 最后读一次 `run → newFront / buildWorkers → serve`：这里能找到先前逐一运行过的构造器。同一 `main.go` 仍是普通启动和 `init-secrets` 的入口。
+前面 10 章逐次引入了核心服务与 worker；本章运行 `step support 12 "$LEARN"` 后，剩余的全部连接器驱动、完整配置、配套测试、JSON Schema 契约、前端站点与 mock 都已合拢到位。最后再回读一遍 `cmd/foundry/run.go` 里的 `run → newFront / buildWorkers → serve`：现在里面每一行构造器，你都已经亲手从外往里走过一遍！
+
+执行最终四项整仓核验（**请务必先执行 `step check 12 "$LEARN"` 再安装前端 `node_modules`，避免构建产物影响严格文件比对**）：
 
 ```bash
 step audit 12
@@ -207,21 +252,28 @@ go -C "$LEARN/backend" build ./...
 go -C "$LEARN/backend" vet ./...
 ```
 
-`check` 逐文件核对固定提交，包括核心 Go 文件；请先做源码核对，再生成前端依赖与构建产物。用自己的后端再启动一次时继续载入 `$LAB/foundry.env`，保持 `HELIX_FOUNDRY__AI__DEFAULT__PROVIDER=none`。要验证站点本身，从 `$LEARN` 使用项目指定的 Node 和 pnpm 版本，执行 `pnpm install --frozen-lockfile`、`pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm e2e`。Playwright 使用产品 mock，验证页面行为；Go 集成测试另需要独立测试数据库，配置见 `backend/compose.test.yaml`。
+预期结果：
+- `step audit 12` 校验全部 11 个实践章节（02～12）共 **43 处手写与跟读代码片段**全部通过；
+- `step check 12 "$LEARN"` 与固定提交 `9ffd68f0de6a686930e7ea85485f28dc1ad9cab8` 全部 **1,754 个文件**逐字节匹配；
+- 完整后端 `go build ./...` 与 `go vet ./...` 零报错、零警告！
 
-完整前端还带有一次跨页面的 Acme 回放。`tests/e2e/sample.spec.ts` 从新工作区进入样例，连接数据库、上传文档、生成、加载，直到第一次问答；重新打开页面后应从已有记录继续。运行 `pnpm e2e tests/e2e/sample.spec.ts --project=hosted` 可以专看这条路径。它使用 Playwright 的 mock 后端。与前面直接查询 MySQL、读快照和解析 PDF 的结果合看，就能判断是 UI 传错了标识，还是后端没有产生预期数据。
+> **可选：前端站点与全栈 E2E 复验**
+> - 重新启动完整后端时继续载入 `$LAB/foundry.env`，保持 `HELIX_FOUNDRY__AI__DEFAULT__PROVIDER=none`；
+> - 在 `$LEARN` 下使用项目指定的 Node 24 与 pnpm 执行 `pnpm install --frozen-lockfile`、`pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm e2e`（Playwright 使用产品 mock 验证 UI 行为）；其中 `pnpm e2e tests/e2e/sample.spec.ts --project=hosted` 专门演练 Acme 端到端跨页面回放（新建工作区 → 接库 → 上传 → 生成 → 加载 → 问答 → 刷新续看）；
+> - Go 全套数据库集成测试配置见 `backend/compose.test.yaml`。
 
-## 12.4 出错时，从丢失的第一个结果查起
+## 12.4 实战排障速查：出错时，从丢失的第一个结果查起
 
-| 已有结果           | 缺少结果             | 从哪里定位                                                      |
-| ------------------ | -------------------- | --------------------------------------------------------------- |
-| 能发现六张表       | 重启后找不到连接     | 比对工作区、MySQL 数据库和保存的连接 ID                         |
-| 有连接和同步任务   | 没有表快照           | 查 `sync.status/error`、worker 领取日志和 S3 对象写入           |
-| 快照和文档集都存在 | 没有可加载版本       | 查 generation 的输入表、来源标识，以及 `LoadRefusal` 返回的原因 |
-| load 已受理        | 没有可读图           | 查 graph job 阶段、固定的对象位置和外部 Ingest 服务             |
-| 图能读，问答缺证据 | 引用打不开或范围不对 | 查问题使用的 load、版本和调用人的来源权限，再核对原文           |
+| 已有结果 | 缺少的下一步结果 | 优先排查路径（对应章节） |
+| --- | --- | --- |
+| 能发现 6 张表和主外键 | 重启后查不回连接器 | 比对工作区 ID、MySQL 库名与保存的 `$LAB/connector-id`（第 3 章） |
+| 已有连接和同步任务号 | S3 里没有表快照 | 查 `sync.status/error`、`foundry-sync-worker` 认领日志与对象存储健康状态（第 4 章） |
+| 数据未改却每次重写全部快照 | `s3_key` 每次变化 | 检查 `publishFull` 的 `ContentDigest` 比较与 `TouchConnectorTable` 早退分支（第 5 章） |
+| 快照和文档集都已存在 | 拿不到可加载版本 `versionId` | 查 generation 钉死的输入表、`TableSourceID` 与 `LoadRefusal` 拒绝原因（第 7～8 章） |
+| `load` 已受理并返回 ID | 图里读不到数据 | 查 graph job 阶段、钉死的对象位置、租约围栏与外部 Ingest 服务（第 8～9 章） |
+| 图能读，问答缺证据或越权 | 引用打不开或权限范围不对 | 查问题绑定的 `loadId`/`versionId`、调用者 `Visibility` 与 `still.within(held)` 复验（第 9～11 章） |
 
-最终可以从一次页面操作一直讲到那条状态记录由谁写入、下一步由谁读取。前端样式、登录、计费和其余驱动可在需要时阅读。[源码覆盖表](appendix-b-coverage.md)
+恭喜你走完全部 12 章！现在，从浏览器里一次点击开始，你可以顺着每一条标识（`connectorId → syncId → setId/documentId → versionId → loadId → questionId`），把每一张表由谁写入、哪段代码负责校验和防错、下一步由谁消费全部讲得清清楚楚。前端样式、登录、计费和其余连接器驱动可在需要时按[源码覆盖表](appendix-b-coverage.md)直接对照源码阅读。
 
 [上一章 · 业务层召回、多轮问答与外部集成](11-business-recall.md)
 

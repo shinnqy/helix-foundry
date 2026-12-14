@@ -1,12 +1,53 @@
 # 第 8 章：HelixDB 接入、图谱加载与增量刷新
 
-本体版本能表达“Subscription 属于 Account”，查询引擎还需要客户、订阅、关系和来源真正落入一份图。今天从一条 `loads` 请求进入执行这件事的 graph worker。
+**上一章留下的问题**：第 7 章产出的 `$LAB/version-id`（`agent_bundle`）清晰定义了 `Account`、`Subscription`、关系与规则，但那只是一份静态蓝图——HelixDB 图数据库里还没有真正写入任何客户节点、订阅边或合同证据！把蓝图落地进 HelixDB 时，会立刻冒出四个关键工程问题：
+1. **为什么有了 `versionId` 还需要 `loadId`？** 同一个本体版本，今天同步完加载一次，明天数据更新后再加载一次，两次加载的数据快照不同，必须用独立的 `loadId` 把它们隔离开，且重试同一次点击必须幂等；
+2. **什么版本才配进图库？** 手填的 `foundry_v1`、还没回答完阻塞问题的草案、或者 Datalog 规则没全量跑过数据实测的半成品，绝对不能放进图写流水线；
+3. **写图期间源表又同步了怎么办？** 如果重试时不小心读了新快照，同一份 `load` 里就会混入两套不同时刻的数据；
+4. **后续只改了 `SUB-2028` 一行（第 5 章）时，能否不重建整张图，安全走极速增量 Diff Reload？**
 
-在同一个学习目录执行 `step support 08 "$LEARN"`，用 `step files 08` 查看编辑位置。
+## 由外往里改：本章在全局中的位置
 
-## 8.1 为什么一个版本还需要 load ID
+```text
+POST /ontologies/{id}/loads ─► api.Service.CreateFoundryLoad
+                                 ├─► clientToken 幂等查重（撞到别的 versionId 直接拒！）
+                                 ├─► ontologyagent.LoadRefusal() 准入门禁（必须 done + 规则全评测）
+                                 ├─► 月度加载预算检查 + 分配 loadId ─► MySQL(foundry_graph_jobs)
+                                                                             │
+                                                                             ▼
+foundry-graph-worker ─► 认领任务 + 启动带租约围栏的 graphproxy（绝不暴露 HelixDB 密钥）
+                          └─► runner.ingest()
+                                ├─► 首次尝试钉死表快照位置（r.tables）
+                                ├─► 若为增量 apply：fitsChangeFile() 6 条铁律判定是否走 Diff Reload
+                                ├─► gRPC Agent.Ingest ─► 若报 PositionMismatch 自动退回全量快照重放
+                                └─► 紧接 extract 处理文档抽取
+```
 
-写 `CreateFoundryLoad` 时，先看 `clientToken`。用户重试同一次点击时要得到同一份任务；同一个 token 配另一个版本会被拒绝。再看 `LoadRefusal`，理解手填 Definition v1、未完成草案和未评估完的规则为什么不能进入写图阶段。最后把 `VersionID` 和新分配的 `LoadID` 一起写入图任务。这样重新加载同一版本时也能保留两个可区分的结果。
+## 本章任务卡
+
+| 维度 | 说明 |
+| --- | --- |
+| **要解决什么** | 建立幂等、有预算与规则门禁保护的图加载入口，打通 `graph-worker` 驱动 `Ingest` 写入 HelixDB 的完整状态机与增量 Diff Reload 准入判定 |
+| **要实现什么** | 动手实现 3 个函数（均为固定提交）：`api.Service.CreateFoundryLoad`、`foundry-graph-worker.runner.ingest`、`foundry-graph-worker.fitsChangeFile`；跟读 1 个已有函数：`ontologyagent.LoadRefusal`（固定提交） |
+| **要调用什么** | `graphproxy`（受控租约写代理）、`ontologyagent.Client.Ingest`、MySQL `CreateFoundryLoad` / `SumFoundryGraphJobSpend` |
+| **为什么这样做** | ① 写图通过临时签发令牌的 `graphproxy` 中转，租约一旦失效立即掐断在途写请求，杜绝双写脑裂；② `fitsChangeFile` 严守 6 条铁律，只要存在嵌套数组、关联查表变更或改超半表就退回全快照差分，宁可慢一点绝不写脏图 |
+
+在同一个学习目录执行准备命令，查看本章需要动手填写的位置：
+
+```bash
+step support 08 "$LEARN"
+step files 08
+```
+
+## 8.1 为什么一个版本还需要 `loadId`：`CreateFoundryLoad` 与 `LoadRefusal`
+
+写 `CreateFoundryLoad` 时重点盯住四道防线：
+1. **`clientToken` 幂等与冲突校验**：前端网络抖动重试同一点击，返回同一个 `loadId`；但如果调用方拿同一个 `clientToken` 换了另一个 `versionId`，立刻报 `InvalidArgument` 防止错发；
+2. **`LoadRefusal` 准入门禁**：拦截非 `agent_bundle`、未完成（非 `StatusDone`）、漏评测规则（`Evaluated != Count`）以及无源 `generation` 的版本；
+3. **月度预算熔断**：对比工作区当月已花加载费用与预算上限，超额提前拒绝；
+4. **并发防重**：数据库唯一约束防止同一本体同时跑两个加载/抽取任务，发生 `ErrConflict` 时再回查一次 `clientToken`——若是同一个点击并发撞车就优雅返回已有 `load`，若是不同点击撞车才报错。
+
+在 `backend/api/loads.go` 实现 `CreateFoundryLoad`，并对照跟读 `ontologyagent/generator.go` 的 `LoadRefusal`：
 
 <details>
 <summary>api/loads.go · (s *Service) CreateFoundryLoad（动手实现，固定提交）</summary>
@@ -108,9 +149,15 @@ func LoadRefusal(v *model.OntologyVersion) (string, error) {
 
 </details>
 
-## 8.2 从快照位置进入图写入
+**逐行看 `CreateFoundryLoad` 与 `LoadRefusal`：**
+- **`job.ID = loadID` 且 `job.LoadID = loadID`**：首次全量加载任务本身就用 `loadID` 作为任务 ID，既省去一层无谓映射，又让后续审计（例如查本次 load 的行级错误报告）直接按 `load.ID` 定位。
+- **为什么 `LoadRefusal` 对 `def.Rules.Evaluated != def.Rules.Count` 毫不留情？** 如果草案里有 5 条 Datalog 规则，只有 3 条在真实样本上跑过校验，剩下 2 条可能是语法死循环或字段名写错——放进生产加载轻则炸掉查询、重则产出错误推理。
 
-沿 `foundry-graph-worker/task.go` 的 `process` 到 `runner.run`。worker 先固定本次 load 使用的表及对象位置，避免重试时误取后一次同步的快照。`ingest` 把版本中的实体、关系定义和表映射连到这些来源，交给外部引擎；`extract` 再处理文档。图请求通过 `graphproxy`，写权限与正在执行的任务和租约关联。租约失效后，旧执行者应停止写入。
+## 8.2 从快照位置进入图写入：`runner.ingest` 与增量准入 `fitsChangeFile`
+
+沿 `workers/foundry-graph-worker/task.go` 的 `process` 进入 `runner.run`：worker 认领任务后，先把本批次要读的表及快照对象位置钉死（防止重试时误读后一次同步的快照），接着启动绑定本次租约的 `graphproxy`（一旦租约丢失或超时，本地时间围栏立刻掐断代理连接，确保旧执行者无法继续向 HelixDB 写数据），最后把 `OntologyTOML`、`MappingsTOML` 和本地缓存好的表源交给外部引擎的 `Ingest`，完成后再进入文档抽取 `extract`。
+
+在 `backend/workers/foundry-graph-worker/run.go` 实现 `ingest`：
 
 <details>
 <summary>workers/foundry-graph-worker/run.go · (r *runner) ingest（动手实现，固定提交）</summary>
@@ -220,7 +267,12 @@ func (r *runner) ingest(ctx context.Context, job *model.FoundryGraphJob, version
 
 </details>
 
-第 5 章已经产生过一条订阅变化。这里要多问一步：这条变化能否单独作用于映射后的图？`fitsChangeFile` 检查变化序号是否连续、主键能否对应映射的行键、变化规模以及关联依赖；不满足就重新读对应的完整输入。数据库的一行更新可能影响多个图对象。
+**逐行看 `runner.ingest`（三个高可靠性设计）：**
+1. **`IngestPositionMismatch` 自动无缝降级**：当增量刷新传过去的变更文件起始位点与图库实际记录的位点对不上时，立刻调用 `withoutChanges` 把这几张表的变更文件剥离、换 `RequestID = job.ID + ":snapshots"` 原地用全量快照重放一次，不把故障甩给用户！
+2. **`IngestIndexesPending` 标记 `Uncounted: true`**：图数据库后台建索引尚未完成属于正常等待，不应消耗任务的 `MaxAttempts` 重试次数，避免大表建索引慢一点就被误杀成永久失败。
+3. **12 种终态精细分流**：`LoadMismatch` / `InvalidMappings` / `SourcesChanged` 明确归为不可重试的 `permanent`；`SourceUnavailable` 自动清缓存重试；`OutcomeUnknown`（写入结果未知）保守重试待图库收敛。
+
+再看第 5 章产生的那条单行订阅更新：它到底满足什么条件，才敢直接以 Delta 变更文件喂给 `Ingest`？在 `backend/workers/foundry-graph-worker/changes.go` 实现 `fitsChangeFile`：
 
 <details>
 <summary>workers/foundry-graph-worker/changes.go · fitsChangeFile（动手实现，固定提交）</summary>
@@ -261,9 +313,18 @@ func fitsChangeFile(c tableChange, batches []*model.ConnectorChangeBatch, mapped
 
 </details>
 
-## 8.3 分开观察“已受理”和“已写入”
+**逐行看 `fitsChangeFile` 的 6 条铁律（缺一不可，否则退回全快照差分）：**
+1. 变更批次序号必须**严格连续**（`b.Seq == c.position.ChangeSeq + i + 1`），且每一批都必须是增量批次（`ConnectorChangesBatch`，中途无 `replace` 断层），也不是滑动窗口表；
+2. 累计改动行数严格小于半表（`rows * 2 < c.table.RowCount`）——改超过一半时，直接全量差分反而更快；
+3. 源表必须有非空主键，且 `mappings.toml` 里每一条 `row_key` 列集合与数据库主键完全一致（否则按主键变更无法一一对应图对象）；
+4. 映射不含父子嵌套数组展开（`!mapped.Nested`），也没有被其他表当作查表字典依赖（`!mapped.LookedUp`）；
+5. 本映射自己 `LooksUp` 引用的上游表本次也没发生变化（否则上游字典改了，本表必须全量重算关联）。
 
-重新启动程序，在操作终端给第 7 章真实版本提交一次 load，再重放相同请求。观察输出中的任务状态，重复提交后 ID 应当相同。
+## 8.3 验收：分开观察“API 幂等受理”与“Worker 真实落图闭环”
+
+### 第一步：重启程序，向第 7 章的真实版本提交 `load` 并验证 `clientToken` 幂等
+
+终端一重新运行 `build_foundry` 和 `run_foundry`，操作终端执行：
 
 ```bash
 ONT=$(cat "$LAB/ontology-url")
@@ -274,12 +335,29 @@ foundry_api "$ONT/loads" -d @"$LAB/load-request.json" | jq -e --arg id "$LOAD" '
 foundry_api "$ONT/loads/$LOAD" | jq '.load | {id,versionId,status,jobs}'
 ```
 
-基础实验只运行数据库和对象存储，受理 load 不会凭空写出图。下面用原项目的测试运行真正的 graph worker，把外部引擎和网关换成测试端点。阅读 `TestLoadPins` 时在重试前后比较输入位置，阅读 `TestLoad` 时从 Ingest 请求跟到完成状态。后续章使用同样的方式，在学习工程里确定性地验证读、审核和问答。
+预期观察：
+- 第一次 `POST /loads` 受理成功并输出新的 `$LAB/load-id`；
+- 第二次用相同 `clientToken: "acme-load"` 重放请求，精确返回**同一个 `load.id`**（`jq -e` 退出码为 0）；
+- `GET /loads/$LOAD` 显示该 load 关联的 `versionId`、`status` 和底层 `jobs`。
+
+### 第二步：用真实 `graph-worker` 闭环测试验证快照钉死、租约围栏与增量准入
+
+基础实验只运行数据库和对象存储，受理后的 `load` 不会凭空把图写进未启用的外部引擎。下面在你的学习工程中直接运行真正的 `foundry-graph-worker` 测试（仅把外部引擎和网关替换成可控测试端点），重点关注 `TestLoadPins`（重试前后对比快照位置不变）、`TestLeaseFence`（租约超时即主动掐断写代理）与 `TestFitsChangeFile`：
 
 ```bash
 go -C "$LEARN/backend" test -count=1 ./workers/foundry-graph-worker -run 'Test(Load|LoadPins|LeaseFence|FitsChangeFile)$'
 step check 08 "$LEARN"
 ```
+
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| 重放相同 `clientToken` 报错而非返回原 `load.id` | `CreateFoundryLoad` 未在新建前先查 `GetFoundryGraphJobByClientToken`，或在 `ErrConflict` 分支漏回查 | 检查 `api/loads.go` |
+| `POST /loads` 返回 `FailedPrecondition` 拒绝加载 | 第 7 章拿到的不是 `agent_bundle` 版本，或 `version-id` 为空 | 检查 `cat "$LAB/version-id"` 并确认 `GET /versions/{id}` 的 `format` |
+| `TestFitsChangeFile` 失败 | `rows*2 >= c.table.RowCount` 边界或 `LooksUp` 上游变更检查漏写 | 对照检查 `workers/foundry-graph-worker/changes.go` |
+
+**新的症状出现了**：现在我们已经打通了“把蓝图安全写入 HelixDB 并记录唯一 `loadId`”的写路径。当业务人员打开图探索器（Explorer）点击客户 `ACC-1023`（Brightmoor）时，后端怎么保证按这份 `loadId` 对应的版本（而不是刚刚发布但还没加载的新版本！）实时算规则并返回来源证据？又怎么防止某一个工作区狂刷大查询把整个读服务打垮？第 9 章，我们进入 **图探索后端、实时规则读取与来源证据**！
 
 [上一章 · Ontology 建模、Agent 协同与版本管理](07-ontology-modeling.md)
 

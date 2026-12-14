@@ -1,12 +1,46 @@
 # 第 10 章：数据治理闭环、审核回写与决定复用
 
-如果合同写的是一个简称，图中却有两个可能对应的客户，用户需要看到这条判断的原文和候选记录。本章沿一次审核决定，看它如何影响当前加载以及下一次抽取。
+**上一章留下的问题**：第 9 章让我们能在图里查到客户和它的来源证据，但真实文档抽取永远充满不确定性——比如合同里只写了简称“Brightmoor”而图里有两个相似客户候选、或者两份合同对 `notice_days` 给出了冲突值、再或者某条低置信度关系被引擎暂扣等待人工放行。要把这些歧义变成高质量知识图谱，必须解决三个硬核治理问题：
+1. **审核队列翻页不能串版**：管理员翻到第 2 页时后台刚好切到了新 `load`，不能把两份图的审核卡片拼在一起；
+2. **绝不信任前端提交的审核上下文**：前端只需提交“审核项 ID + 人工选择”，服务端必须亲自回图库核实该审核项的原类型、原文片段、候选目标实体是否真的存在于当前 load；
+3. **决定必须能跨越重试和下次加载复用，且版本演进后自动淘汰过期决定**：同一份合同重试抽取时，人工已确认过的实体消歧必须自动带入；一旦新版本删掉了某个实体或属性，对应的老决定必须被安全滤除，绝不能把引擎搞崩！
 
-在同一个学习目录执行 `step support 10 "$LEARN"`，用 `step files 10` 查看编辑位置。
+## 由外往里改：本章在全局中的位置
 
-## 10.1 从审核队列拿到一条可核实的问题
+```text
+1. 拉取待审队列: GET /ontologies/{id}/reviews?page_token=<load>:<offset>
+                  └─► api.Service.ListFoundryReviews ─► 直读 HelixDB（FoundryReview + FOUNDRY_CONCERNS）
 
-打开 `api/reviews.go`，从 `ListFoundryReviews` 往下读：服务先找到本体当前的 load，再按条件分页读取队列，把 `reviewKey`、文档、原文片段和候选实体交给界面。前端提交的是一个选择；服务端还要从当前 load 再读取审核项，确认这个选择与目前的事实相容。若用户打开页面后已经换过 load，旧页面上的一行可能已失效。
+2. 提交人工裁决: POST /ontologies/{id}/reviews/{reviewId}:settle
+                  └─► api.Service.SettleFoundryReview
+                        ├─► 回查 HelixDB 核实权威审核项 + 核实目标实体存在 + 校验属性值类型
+                        └─► 落库 MySQL(foundry_review_decisions) + 排入增量重送图任务（resend）
+
+3. 下次抽取复用: foundry-graph-worker ─► runner.decisions()
+                                           ├─► 分页读取本 load 决定 + Extractable() 滤除过期决定
+                                           ├─► 毫秒截断 DecidedAt + 跨文档收敛最早 AliasDecision
+                                           └─► 随 ExtractRequest 一并交给外部引擎！
+```
+
+## 本章任务卡
+
+| 维度 | 说明 |
+| --- | --- |
+| **要解决什么** | 建立“防串版拉取队列 → 服务端权威核实回写裁决 → 下次抽取自动复用且自动淘汰失效决定”的完整人工在环数据治理闭环 |
+| **要实现什么** | 动手实现 2 个函数：`api.Service.ListFoundryReviews`（固定提交）、`api.Service.SettleFoundryReview`（固定提交）；跟读 1 个核心函数：`foundry-graph-worker.runner.decisions`（固定提交） |
+| **要调用什么** | HelixDB 直读查询（`Graph.ReadQuery`）、`FoundryOneValuedLink` / `FoundryDecisionTypes`（本体模式校验）、MySQL `SettleFoundry*` / `ListFoundryLoadDecisions` |
+| **为什么这样做** | ① 翻页令牌内置 `<loadId>:<offset>`，切图瞬间以 `FailedPrecondition` 提醒重拉；② 服务端在落库前校验目标实体存在性与属性类型合法性，否则只要存进一条非法决定，今后每次加载的 `Extract` 都会全盘失败；③ `decisions` 统一截断时间戳到毫秒并收敛最早别名，保证跨重试与跨文档的确定性 |
+
+在同一个学习目录执行准备命令，查看本章需要动手填写的位置：
+
+```bash
+step support 10 "$LEARN"
+step files 10
+```
+
+## 10.1 从审核队列拿到一条可核实的问题：`ListFoundryReviews`
+
+打开 `backend/api/reviews.go`，顺着 `ListFoundryReviews` 看后端如何直接向 HelixDB 拼出一次多子查询：既查出本页的 `FoundryReview` 节点，又沿着 `FOUNDRY_CONCERNS` 出边一次性带回每张审核卡片关联的真实业务实体。
 
 <details>
 <summary>api/reviews.go · (s *Service) ListFoundryReviews（动手实现，固定提交）</summary>
@@ -170,11 +204,19 @@ func (s *Service) ListFoundryReviews(ctx context.Context, req *foundryv1.ListFou
 
 </details>
 
-对照 `api/review_labels.go` 的 `foundryFactQuote`。例如有人说“通知期 30 天”，同页的逾期条款也写了 30 天。文档、引用位置、对应事实和原文需要合在一起核对，仅凭相同的数值无法判断审核选中了哪一条。
+**逐行看 `ListFoundryReviews`（四个细腻的工程细节）：**
+1. **防串版翻页令牌 `<loadId>:<offset>` + 严格格式校验**：不仅拦截 `tokenLoad != load.ID`（切 Load 立刻报 `FailedPrecondition`），还用 `strconv.Itoa(offset) != at` 拒绝 `"load-1:050"` 这类手改过的伪造令牌。
+2. **哨兵多查 1 条（`end := offset + reviewPage + 1`）**：不用再发一次 `COUNT` 查询就能精确判断有没有下一页。
+3. **只挂载真正的业务实体（`!strings.HasPrefix(e.Label, "Foundry") && (e.EntityKey != "") != (e.NormName != "")`）**：过滤掉 `FoundryDocument` 等内部辅助节点和缺身份的脏节点，避免把内部元节点混进前端审核卡片。
+4. **懒加载 `oneValued`**：只有当前页真的出现 `reason == "conflict"` 时才去 MySQL 读一遍 `ontology.toml` 判断该关系边是不是单值边，避免平时白查数据库！
 
-## 10.2 从一次选择到可重放的决定
+> **对照阅读 `api/review_labels.go` 的 `foundryFactQuote`**：例如 Brightmoor 合同第 1 页同时出现了“书面通知至少 30 天”和“账单逾期 30 天”两条 30 天条款——单看数值根本分不清审核员选的是哪一条，必须把文档 ID、段落序号、`[start, end)` 原文区间和事实键合在一起向图库核验！
 
-在 `SettleFoundryReview` 里从 `reviewID` 找原审核项，注意哪些字段来自可信的当前图，哪些是用户的选择。名称消歧可选择目标实体或标为数据中不存在；属性冲突和待批准的声明有各自的决定类型。决定与文档及事实身份一起持久化，有些决定还会排入重新发送任务。返回的 `applied` 说明当前应用进度。
+## 10.2 从一次人工选择到可重放的决定：`SettleFoundryReview`
+
+审核员在界面点击确认后，`SettleFoundryReview` 接手。它绝不盲信前端传来的任何元数据，而是先按 `review_key` 从当前 load 的图里把权威审核项读出来，按三大裁决分支（暂扣声明 `low_confidence/unverified/conflict`、名称消歧 `unresolved/ambiguous/...`、属性冲突 `prop_conflict`）分别核对类型与目标实体，再持久化并排入增量重送任务（`resend`）。
+
+在 `backend/api/review_decisions.go` 实现 `SettleFoundryReview`：
 
 <details>
 <summary>api/review_decisions.go · (s *Service) SettleFoundryReview（动手实现，固定提交）</summary>
@@ -406,7 +448,14 @@ func (s *Service) SettleFoundryReview(ctx context.Context, req *foundryv1.Settle
 
 </details>
 
-随后打开 graph worker 的 `decisions`。下一次处理该文档时，worker 按本次本体和来源整理可复用的决定，丢开已经失效的目标。这样在同一份合同上再做抽取时，已确认的客户不会仅仅因为任务重试而再次等待人工选择。新版已把审核安排在读图之后，`loadId`、实体键和证据范围都可以沿用前一章的理解。
+**逐行看 `SettleFoundryReview`（三个极关键的数据正确性护栏）：**
+1. **`prop_conflict` 必须记录来源文档列表 `d.DocumentIDs`**：这样在第 9 章、第 11 章面向受限成员查询时，如果某个属性冲突决策来自一份“该成员无权查看的机密合同”，系统才能通过 `DocumentIDs` 精准扣留该属性，绝不走漏机密！
+2. **严格按本体类型校验 `propType.DecisionValue(raw)` 且整数用 `strconv.AppendInt`**：只要有一条类型不对的决定写进 MySQL，今后每次全量加载的 `Extract` 都会被引擎直接拒绝；整数直接按 int64 格式化，绝不经 `float64` 丢精度。
+3. **落库前亲自去图里确认目标实体存在（`len(entities) != 1` 即拒绝）**：区分有主键类型（按 `entity_key` 查）和按名称类型（按 `norm_name` 查）；此外，一旦消歧确认了某个简称指向某实体，还会通过 `s.documentsAsking` 一并通知同 load 里所有提到同一个简称的其他文档一起生效！
+
+## 10.3 决定如何跨越重试与下次抽取自动复用：`runner.decisions`
+
+随后跟读 `workers/foundry-graph-worker/decisions.go` 中的 `runner.decisions`：当 `graph-worker` 再次对该文档集跑 `Extract` 时，它会按本次本体模式过滤出仍然有效的历史决定，连同跨文档收敛出的最早别名（`AliasDecision`）一起喂给抽取引擎——已经人工确认过的客户，绝不会因为任务重试或下次同步又跑出来弹窗问一遍！
 
 <details>
 <summary>workers/foundry-graph-worker/decisions.go · (r *runner) decisions（跟读已有函数，固定提交）</summary>
@@ -543,7 +592,14 @@ func (r *runner) decisions(ctx context.Context, job *model.FoundryGraphJob, onto
 
 </details>
 
-## 10.3 验证决定属于哪一份图
+**逐行看 `runner.decisions`：**
+- **`!d.Extractable(types)` 优雅跳过过期决定**：当新版本体删掉某个属性或实体类型时，不报错中断加载，只记下 `stale++` 并打日志跳过。
+- **`decision.DecidedAt.Truncate(time.Millisecond)`**：引擎落盘存储时间戳精确到毫秒；发送前先截断到毫秒，确保两次顺序不同的批处理对同一毫秒内的批准排序完全一致！
+- **跨文档别名取最早决定（`earliest` 按 `DecidedAt`、平手按 `ID`）**：多份文档曾对同一个简称做过消歧时，稳定收敛到唯一一条 `AliasDecision`，输出完全确定可重放。
+
+## 10.4 验收：验证审核回写与决定复用双方向
+
+在学习工程中运行两个方向的闭环测试：`TestListFoundryReviews` / `TestSettleFoundryReview` 验证 API 层直读图、实体核验与决定落库；`TestExtractReviewDecisions*` 验证抽取调用方把有效决定带入、把过期决定安全跳过：
 
 ```bash
 go -C "$LEARN/backend" test -count=1 ./api -run 'Test(ListFoundryReviews|SettleFoundryReview)$'
@@ -551,9 +607,17 @@ go -C "$LEARN/backend" test -count=1 ./workers/foundry-graph-worker -run 'TestEx
 step check 10 "$LEARN"
 ```
 
-`TestSettleFoundryReview` 构造带来源、候选者和当前 load 的审核项，检查保存的决定记录了文档及作出选择的人。第二组测试换到抽取调用方，分别验证有效的决定被带入、过期的决定被舍弃。这样可以在没有活动图库的学习环境里复验两个方向。
+> **在已有当前可查询 load 的部署上**：调用 `GET …/ontologies/{ontologyId}/reviews` 拿到真实 `reviewKey`，核对 `quote`、`docId` 和 `candidates` 后，按 `settle` 类型提交 `POST …/reviews/{reviewId}:settle`（例如名称消歧请求体为 `{"decision":{"resolve":{"entityKey":"…"}}}`），观察响应里的应用进度并重读队列。想继续追踪同类缺口为何反复出现，可延伸阅读 `workers/foundry-heal-worker`（自愈审计）；自动化工作流的 DAG 拓扑校验独立在 `backend/automation`。
 
-在已有当前 load 的部署上，用 `GET …/ontologies/{ontologyId}/reviews` 取得真实 `reviewKey`。选择前核对 `quote`、`docId` 和 `candidates`；`POST …/reviews/{reviewId}:settle` 的 `decision` 要与该审核项的 `settle` 类型对应。例如排队的是名称消歧，在 UI 选择已有客户时，请求体的形状是 `{"decision":{"resolve":{"entityKey":"…"}}}`。这里应填入这条审核项返回的候选键。重新发送前再看响应里的应用进度，然后重读队列和决定列表。要追踪同类问题为何再次出现，再读 `workers/foundry-heal-worker` 的审计；自动化工作流的 DAG 校验独立放在 `backend/automation`。
+### 常见排障
+
+| 现象 | 原因 | 排查方法 |
+| --- | --- | --- |
+| `TestListFoundryReviews` 报切 Load 翻页未被拦截 | 漏了 `tokenLoad != "" && tokenLoad != load.ID` 校验 | 检查 `api/reviews.go` 中 `load` 校验 switch |
+| `TestSettleFoundryReview` 报属性冲突决策未拦截非法类型 | 未按 `propType.DecisionValue(raw)` 校验或漏了 `strconv.AppendInt` | 检查 `api/review_decisions.go` 的 `prop_conflict` 分支 |
+| `TestExtractReviewDecisionsLeftOutOnceStale` 失败 | `decisions()` 漏了 `!d.Extractable(types)` 跳过逻辑 | 检查 `workers/foundry-graph-worker/decisions.go` |
+
+**新的症状出现了**：现在数据已经洗干净、入好图，歧义也能被审核员闭环消化并持续复用。终于到了回到第 1 章开头那个终极问题的时刻——销售直接在 Ask 里问：**“Brightmoor 目前买了多少席位，续约时想减到多少，最迟哪天必须给出书面通知？”** 一次多步图谱问答可能要跑十几秒甚至几十秒，还要流式吐出推理事件、防止中途被管理员撤权后泄露答案、并支持外部 Agent 通过 HTTP Ask 幂等长轮询调用！第 11 章，我们打通**业务层召回、多轮问答与外部集成**！
 
 [上一章 · 图探索后端、实时规则读取与来源证据](09-graph-exploration.md)
 
